@@ -162,12 +162,12 @@
 /* ---------- 0. Config / Utils ---------- */
 const CFG = {
   gravity: 2600,          // px/s^2
-  jumpVel: 980,           // px/s
-  doubleJumpVel: 860,     // px/s
+  jumpVel: 720,           // px/s（到達高≒100px。2026-12-14実機感想で980から縮小）
+  doubleJumpVel: 680,     // px/s（空中タップで2段目）
   holdGravityRate: 0.55,  // 長押し中の重力倍率
   holdMaxTime: 0.22,      // 長押し効果の上限 [s]
   coyoteTime: 0.08,       // [s]
-  bufferTime: 0.1,        // 入力バッファ [s]
+  bufferTime: 0.15,       // 入力バッファ [s]（2段目のタップを取りこぼさない）
   playerXRate: 0.3,       // 画面左からの固定位置
   maxSpeed: 1400,         // 速度上限 [px/s]
   deadZone: 20,           // これ未満は停車扱い [px/s]
@@ -397,7 +397,7 @@ class StageGenerator {
     const last = this.platforms[this.platforms.length - 1];
     const gapTime = rand(CFG.gapTimeMin, CFG.gapTimeMax);
     const gap = Math.max(40, v * gapTime);
-    const jumpHeight = CFG.jumpVel * CFG.jumpVel / (2 * CFG.gravity);  // ≒185px
+    const jumpHeight = CFG.jumpVel * CFG.jumpVel / (2 * CFG.gravity);  // ≒100px
     const maxUp = jumpHeight * 0.6;                                     // 上りは到達高の60%まで
     const minY = H * 0.42, maxY = H * 0.84;
     let y = last.y + rand(-maxUp, 150);
