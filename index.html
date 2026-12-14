@@ -91,7 +91,7 @@
     <p class="sub">移動中の車窓から見える風景の流れる速度と連動して、<br>
       線画の棒人間が建物の屋根や電線の輪郭を飛び越えて走る、子供の頃の空想ゲーム。</p>
     <div class="howto">
-      <span>👆 タップ＝ジャンプ</span><span>⏱ 長押し＝高く跳ぶ</span><span>🪽 空中タップ＝2段ジャンプ</span>
+      <span>👆 タップ＝ジャンプ</span><span>⏱ 長押し＝高く跳ぶ</span><span>🪽 空中タップ＝2段ジャンプ</span><span>🏠 景色の屋根・ガードレールの線が足場になるよ</span>
     </div>
     <div class="notice">
       🔒 カメラ映像はあなたの端末の中だけで処理され、外部に送信・保存されることはありません。<br>
@@ -124,10 +124,12 @@
 <div id="demoPanel" class="ctrlPanel">
   <label>速度 <input id="speedSlider" type="range" min="0" max="1000" step="10" value="420"></label>
   <label><input id="autoToggle" type="checkbox"> 自動加減速（疑似ダイヤ）</label>
+  <label><input id="contourDemoToggle" type="checkbox" checked> 実景足場</label>
 </div>
 <!-- カメラ用コントロール -->
 <div id="cameraPanel" class="ctrlPanel">
   <label><input id="monoToggle" type="checkbox"> モノクロ表示</label>
+  <label><input id="contourCamToggle" type="checkbox" checked> 実景足場</label>
 </div>
 
 <!-- ゲームオーバー -->
@@ -147,13 +149,14 @@
 <script>
 "use strict";
 /* ============================================================
-   車窓ランナー v0.1（単一ファイル / 外部ライブラリなし）
-   設計書: docs/design.md
+   車窓ランナー v0.2（単一ファイル / 外部ライブラリなし）
+   設計書: docs/design.md / docs/v02-contour-platforms.md
    モジュール分割:
      0. Config / Utils
      1. InputSource（DemoSource / CameraSource）
-     2. SpeedEstimator（1次元相関による速度推定 §4）
-     3. StageGenerator（足場・壁の手続き生成 §5）
+     2. AnalysisFrame（192x108グレースケール共有）/ SpeedEstimator（1次元相関 §4）
+     2.5 ContourDetector（水平線検出・追跡。実景足場 v0.2）
+     3. StageGenerator（足場・壁の手続き生成 §5 ＋ 実景線分の採用）
      4. Player（物理・入力・棒人間アニメーション §5）
      5. Renderer（背景 / 足場 / 棒人間 / HUD §6）
      6. GameState / メインループ / UI配線
@@ -174,6 +177,16 @@ const CFG = {
   stopSpeed: 8,           // 世界が止まる速度 [px/s]
   gapTimeMin: 0.35, gapTimeMax: 0.75,  // 隙間の時間換算 [s]
   screenMeters: 20,       // 画面幅 ≒ 20m
+  // 実景足場（v0.2）: 検出・採用の調整値
+  contour: {
+    gradThresh: 26,       // 縦勾配の強さしきい値（輝度差）
+    minRun: 24,           // 水平ランの最小長 [解析px]
+    minAge: 3,            // 採用に必要な持続フレーム数（解析フレーム）
+    rowMinRate: 0.30,     // 検出対象の縦範囲（画面高比。空・電線の上部を除外）
+    rowMaxRate: 0.85,     // 同（地面・線路の線を除外）
+    upRate: 0.8,          // 上り到達帯 = ジャンプ到達高 × この率
+    maxDown: 240,         // 下り到達帯 [画面px]
+  },
 };
 const clamp = (v, lo, hi) => v < lo ? lo : (v > hi ? hi : v);
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -199,6 +212,7 @@ function resize() {
   skyGrad = ctx.createLinearGradient(0, 0, 0, H);
   skyGrad.addColorStop(0, "#38bdf8"); skyGrad.addColorStop(0.55, "#bae6fd");
   skyGrad.addColorStop(0.8, "#fef3c7"); skyGrad.addColorStop(1, "#fde68a");
+  renderer.resizeScenery();   // デモ風景オフスクリーン（実景足場の検出入力）も追従
   if (oldH > 0 && H !== oldH) {  // 回転・リサイズ時は縦位置を比例で追従
     player.feetY *= H / oldH;
     for (const p of stage.platforms) p.y = clamp(p.y * H / oldH, H * 0.3, H * 0.9);
@@ -264,41 +278,52 @@ class CameraSource {
   get ready() { return !!this.stream && video.readyState >= 2 && video.videoWidth > 0; }
 }
 
+/* ---------- 2. AnalysisFrame（192x108グレースケール共有） ---------- */
+// 速度推定と水平線検出で同じ縮小グレースケールを共有する。
+// 入力は抽象化し、カメラ映像（video）でもデモ風景（canvas）でも同じ検出が働く。
+class AnalysisFrame {
+  constructor() {
+    this.AW = 192; this.AH = 108;
+    this.off = document.createElement("canvas");
+    this.off.width = this.AW; this.off.height = this.AH;
+    this.octx = this.off.getContext("2d", { willReadFrequently: true });
+    this.gray = new Float32Array(this.AW * this.AH);
+  }
+  // source（video / canvas）を画面アスペクトの中央クロップで192x108へ縮小し輝度化する
+  capture(source, sw0, sh0) {
+    const targetAspect = W / Math.max(1, H), srcAspect = sw0 / Math.max(1, sh0);
+    let sw, sh, sx, sy;
+    if (srcAspect > targetAspect) { sh = sh0; sw = sh0 * targetAspect; sx = (sw0 - sw) / 2; sy = 0; }
+    else { sw = sw0; sh = sw0 / targetAspect; sx = 0; sy = (sh0 - sh) / 2; }
+    this.octx.drawImage(source, sx, sy, sw, sh, 0, 0, this.AW, this.AH);
+    const img = this.octx.getImageData(0, 0, this.AW, this.AH).data;
+    for (let i = 0, idx = 0; i < this.gray.length; i++, idx += 4)
+      this.gray[i] = img[idx] * 0.299 + img[idx + 1] * 0.587 + img[idx + 2] * 0.114;
+    return this.gray;
+  }
+}
+
 /* ---------- 2. SpeedEstimator（設計書§4: 1次元相関方式） ---------- */
 class SpeedEstimator {
   constructor() {
     this.AW = 192; this.AH = 108; this.BANDS = 6; this.MAX_DX = 24;
-    this.off = document.createElement("canvas");
-    this.off.width = this.AW; this.off.height = this.AH;
-    this.octx = this.off.getContext("2d", { willReadFrequently: true });
     this.prevProfiles = null;   // 前フレームのバンド別プロファイル
     this.history = [];          // 直近3値（中央値フィルタ用）
     this.v = 0;                 // 平滑化済み速度 [px/s]
     this.lastDx = 0;            // 信頼度低下時の保持用
-    this.accum = 0;             // 解析間隔の蓄積 [s]
-    this.sinceLast = 0;         // 前回解析からの実時間 [s]
   }
-  reset() { this.prevProfiles = null; this.history = []; this.v = 0; this.lastDx = 0; this.accum = 0; this.sinceLast = 0; }
+  reset() { this.prevProfiles = null; this.history = []; this.v = 0; this.lastDx = 0; }
 
-  // 画面アスペクトに合わせた中央クロップで 192x108 へ縮小し、バンド別プロファイルを作る
-  makeProfiles() {
-    const vw = video.videoWidth, vh = video.videoHeight;
-    const targetAspect = W / Math.max(1, H), srcAspect = vw / vh;
-    let sw, sh, sx, sy;
-    if (srcAspect > targetAspect) { sh = vh; sw = vh * targetAspect; sx = (vw - sw) / 2; sy = 0; }
-    else { sw = vw; sh = vw / targetAspect; sx = 0; sy = (vh - sh) / 2; }
-    this.octx.drawImage(video, sx, sy, sw, sh, 0, 0, this.AW, this.AH);
-    const img = this.octx.getImageData(0, 0, this.AW, this.AH).data;
+  // 共有グレースケールからバンド別プロファイルを作る
+  makeProfiles(gray) {
     const bandH = this.AH / this.BANDS;
     const profiles = [];
     for (let b = 0; b < this.BANDS; b++) {
       const prof = new Float32Array(this.AW);
       const y0 = Math.floor(b * bandH), y1 = Math.floor((b + 1) * bandH);
       for (let y = y0; y < y1; y++) {
-        let idx = y * this.AW * 4;
-        for (let x = 0; x < this.AW; x++, idx += 4) {
-          prof[x] += (img[idx] * 0.299 + img[idx + 1] * 0.587 + img[idx + 2] * 0.114);
-        }
+        let idx = y * this.AW;
+        for (let x = 0; x < this.AW; x++, idx++) prof[x] += gray[idx];
       }
       const rows = Math.max(1, y1 - y0);
       for (let x = 0; x < this.AW; x++) prof[x] /= rows;
@@ -346,14 +371,10 @@ class SpeedEstimator {
     return { dx: sub, confidence };
   }
 
-  // 毎フレーム呼ばれる。解析は最大30回/秒。平滑化済み速度 [px/s] を返す
-  update(dt) {
-    this.accum += dt; this.sinceLast += dt;
-    if (this.accum < 1 / 30) return this.v;
-    this.accum = 0;
-    if (!cameraSource.ready) return this.v;
-    const profiles = this.makeProfiles();
-    const dtMeas = Math.max(1 / 120, this.sinceLast); this.sinceLast = 0;
+  // 解析フレームごとに呼ばれる（最大30回/秒、間隔管理はメインループ）。
+  // 平滑化済み速度 [px/s] を返す。dtMeas は前回解析からの実時間 [s]
+  analyze(gray, dtMeas) {
+    const profiles = this.makeProfiles(gray);
     if (!this.prevProfiles) { this.prevProfiles = profiles; return this.v; }
 
     const results = [];
@@ -385,52 +406,214 @@ class SpeedEstimator {
   }
 }
 
-/* ---------- 3. StageGenerator（設計書§5: 手続き生成） ---------- */
+/* ---------- 2.5 ContourDetector（v0.2: 水平線検出・追跡） ---------- */
+// 縦方向勾配（水平エッジ）から、符号が揃う水平ランを線分候補として抽出し、
+// 世界速度ぶん左へ流れる前提でフレーム間対応付けする。3フレーム以上持続した
+// ものだけが足場候補になる（手ブレ・ノイズは持続フィルタで落とす）。
+class ContourDetector {
+  constructor() { this.AW = 192; this.AH = 108; this.tracks = []; }
+  reset() { this.tracks = []; }
+
+  // グレースケールから線分候補 [{x,y,len,sign,score}]（解析座標）を抽出する
+  extract(gray) {
+    const AW = this.AW, C = CFG.contour;
+    const y0 = Math.max(1, Math.floor(this.AH * C.rowMinRate));
+    const y1 = Math.min(this.AH - 2, Math.floor(this.AH * C.rowMaxRate));
+    const cands = [];
+    for (let y = y0; y <= y1; y++) {
+      let runStart = -1, runSign = 0, runSum = 0, runCnt = 0, gap = 0;
+      const closeRun = endX => {
+        if (runStart < 0) return;
+        const len = endX - runStart + 1;
+        if (len >= C.minRun && runCnt > 0) {
+          const mean = runSum / runCnt;
+          cands.push({ x: runStart, y, len, sign: runSign, score: len * Math.min(mean, 80) });
+        }
+        runStart = -1; runSign = 0; runSum = 0; runCnt = 0; gap = 0;
+      };
+      for (let x = 1; x < AW - 1; x++) {
+        // 縦勾配（横方向 [1,2,1]/4 平滑化つき中央差分）
+        const up = gray[(y - 1) * AW + x - 1] + 2 * gray[(y - 1) * AW + x] + gray[(y - 1) * AW + x + 1];
+        const dn = gray[(y + 1) * AW + x - 1] + 2 * gray[(y + 1) * AW + x] + gray[(y + 1) * AW + x + 1];
+        const g = (dn - up) / 4;
+        const strong = Math.abs(g) >= C.gradThresh;
+        const sign = g > 0 ? 1 : -1;
+        if (strong && runStart >= 0 && sign === runSign) {
+          runSum += Math.abs(g); runCnt++; gap = 0;
+        } else if (strong && runStart < 0) {
+          runStart = x; runSign = sign; runSum = Math.abs(g); runCnt = 1; gap = 0;
+        } else if (runStart >= 0 && !strong && gap < 2) {
+          gap++;   // 弱い画素の短い途切れは許容（窓枠の縦桟など）
+        } else if (runStart >= 0) {
+          closeRun(x - 1 - gap);
+          if (strong) { runStart = x; runSign = sign; runSum = Math.abs(g); runCnt = 1; gap = 0; }
+        }
+      }
+      closeRun(AW - 2 - gap);
+    }
+    // 隣接行の重複（同じエッジが勾配の広がりで2〜3行に出る）を強い方だけ残す
+    cands.sort((a, b) => b.score - a.score);
+    const kept = [];
+    for (const c of cands) {
+      const dup = kept.some(k => k.sign === c.sign && Math.abs(k.y - c.y) <= 1.5 &&
+        Math.min(k.x + k.len, c.x + c.len) - Math.max(k.x, c.x) > 0.5 * Math.min(k.len, c.len));
+      if (!dup) kept.push(c);
+      if (kept.length >= 28) break;
+    }
+    return kept;
+  }
+
+  // 解析フレームごとに呼ぶ。shiftPx は前回解析から景色が動いた量 [解析px、左向きが負]
+  update(gray, shiftPx) {
+    const cands = this.extract(gray);
+    for (const t of this.tracks) { t.predX = t.x + shiftPx; t.missed++; t.matched = false; }
+    // スコアの高い候補から順に、予測位置に最も近いトラックへ対応付ける
+    for (const c of cands) {
+      let best = null, bestCost = Infinity;
+      for (const t of this.tracks) {
+        if (t.matched || t.sign !== c.sign || Math.abs(t.y - c.y) > 1.6) continue;
+        const centerDist = Math.abs((t.predX + t.len / 2) - (c.x + c.len / 2));
+        const overlap = Math.min(t.predX + t.len, c.x + c.len) - Math.max(t.predX, c.x);
+        if (overlap <= 0 && centerDist > Math.max(10, c.len * 0.6)) continue;
+        const cost = centerDist + Math.abs(t.y - c.y) * 8;
+        if (cost < bestCost) { bestCost = cost; best = t; }
+      }
+      if (best) {
+        // 実測の移動量（景色の線そのものの速度）をEMAで保持し、採用時の整合チェックに使う
+        const actualShift = c.x - best.x;
+        best.shiftEma = best.age >= 2 ? best.shiftEma * 0.6 + actualShift * 0.4 : actualShift;
+        best.x = c.x; best.y = lerp(best.y, c.y, 0.6); best.len = c.len;
+        best.score = c.score; best.age++; best.missed = 0; best.matched = true;
+      } else {
+        this.tracks.push({
+          x: c.x, y: c.y, len: c.len, sign: c.sign, score: c.score,
+          age: 1, missed: 0, matched: true, adopted: false, shiftEma: shiftPx, predX: c.x,
+        });
+      }
+    }
+    // 見失いが続いたもの・画面外へ出たものを捨てる（予測位置で位置を進めておく）
+    for (const t of this.tracks) if (!t.matched) t.x = t.predX;
+    this.tracks = this.tracks.filter(t => t.missed <= 2 && t.x + t.len > 0 && t.x < this.AW);
+    return this.tracks;
+  }
+}
+
+/* ---------- 3. StageGenerator（設計書§5: 手続き生成 ＋ v0.2実景採用） ---------- */
 class StageGenerator {
   constructor() { this.platforms = []; this.walls = []; }
   reset() {
-    this.platforms = [{ x: -60, y: H * 0.72, len: W * 0.95 + 120 }];
+    this.platforms = [{ x: -60, y: H * 0.72, len: W * 0.95 + 120, kind: "proc" }];
     this.walls = [];
   }
-  // 次の足場を生成する。隙間は時間換算 gap = v × gapTime（§5）
-  generateNext(v) {
-    const last = this.platforms[this.platforms.length - 1];
-    const gapTime = rand(CFG.gapTimeMin, CFG.gapTimeMax);
+  // 足場チェーンの最右端（カバー範囲の終端と、その足場）
+  coverage() {
+    let end = -Infinity, plat = null;
+    for (const p of this.platforms) if (p.x + p.len > end) { end = p.x + p.len; plat = p; }
+    return { end, plat };
+  }
+  // 次の足場を手続き生成する。隙間は時間換算 gap = v × gapTime（§5）。
+  // fill=true（実景足場ON時の補完）は短め・近めにして、次の実景線分が入る余地を残す
+  generateNext(v, fill = false) {
+    const last = this.coverage().plat;
+    const gapTime = fill ? rand(0.12, 0.30) : rand(CFG.gapTimeMin, CFG.gapTimeMax);
     const gap = Math.max(40, v * gapTime);
     const jumpHeight = CFG.jumpVel * CFG.jumpVel / (2 * CFG.gravity);  // ≒100px
     const maxUp = jumpHeight * 0.6;                                     // 上りは到達高の60%まで
     const minY = H * 0.42, maxY = H * 0.84;
     let y = last.y + rand(-maxUp, 150);
     y = clamp(y, Math.max(minY, last.y - maxUp), Math.min(maxY, last.y + 170));
-    const len = clamp(rand(0.35, 0.8) * W, 210, 640);
-    const plat = { x: last.x + last.len + gap, y, len };
+    const len = fill ? clamp(rand(0.22, 0.40) * W, 170, 330)
+                     : clamp(rand(0.35, 0.8) * W, 210, 640);
+    const plat = { x: last.x + last.len + gap, y, len, kind: "proc" };
     this.platforms.push(plat);
-    // 壁（垂直障害物）: 足場上に時々。着地直後に当たらない位置・越えられる高さ
+    // 壁（垂直障害物）: 手続き足場上に時々。着地直後に当たらない位置・越えられる高さ
     if (len > 320 && Math.random() < 0.38) {
-      const h = rand(46, 92);   // 単ジャンプ到達高（≒185px）で十分越えられる
+      const h = rand(46, 92);   // 単ジャンプ到達高（≒100px）で越えられる
       const offset = rand(170, len - 70);
       this.walls.push({ x: plat.x + offset, baseY: plat.y, h, w: 10 });
     }
   }
-  update(dt, v) {
+  // 実景線分トラックから、現在の足場チェーンから到達可能なものを1つ採用する（v0.2）
+  // 採用できたら true。y座標と長さは景色の線そのまま、世界と同じ速度で流れる
+  tryAdoptScene(tracks, v) {
+    const { end, plat: last } = this.coverage();
+    if (!last) return false;
+    const jumpHeight = CFG.jumpVel * CFG.jumpVel / (2 * CFG.gravity);  // ≒100px
+    const maxUp = jumpHeight * CFG.contour.upRate;
+    const playerX = W * CFG.playerXRate;
+    const predShift = -(v / 30) * (192 / Math.max(1, W));   // 解析1フレームの予測移動量
+    let best = null, bestScore = -1;
+    for (const t of tracks) {
+      if (t.adopted || t.age < CFG.contour.minAge || t.missed > 0) continue;
+      const sx = t.x * W / 192, sy = t.y * H / 108, slen = t.len * W / 192;
+      if (slen < 70 || sx < playerX + 100 || sx > W - 30) continue;   // 反応時間と着地長を確保
+      if (sy < H * 0.34 || sy > H * 0.86) continue;
+      if (sx + slen < end + 40) continue;          // カバー範囲を意味のある長さだけ延ばすこと
+      const gap = sx - end;
+      if (gap > Math.max(170, v * 0.85) || gap < -420) continue;      // 隙間は速度×時間換算
+      if (last.y - sy > maxUp || sy - last.y > CFG.contour.maxDown) continue;  // 到達可能な帯
+      // 線そのものの移動速度が世界速度と大きく違うもの（遠景の山並み等）は
+      // 足場化すると景色とずれるため採用しない
+      if (v > 60 && Math.abs(t.shiftEma - predShift) > Math.max(1.4, Math.abs(predShift) * 0.5)) continue;
+      const score = t.score * (1 + Math.min(t.age, 20) * 0.05);
+      if (score > bestScore) { bestScore = score; best = { t, sx, sy, slen }; }
+    }
+    if (!best) return false;
+    best.t.adopted = true;
+    this.platforms.push({ x: best.sx, y: best.sy, len: best.slen, kind: "scene" });
+    return true;
+  }
+  // 実景足場OFF時: 前方の実景足場を取り除き、乗っている分は手続き扱いに戻す
+  removeSceneAhead(playerX) {
+    this.platforms = this.platforms.filter(p => !(p.kind === "scene" && p.x > playerX + 40));
+    for (const p of this.platforms) if (p.kind === "scene") p.kind = "proc";
+  }
+  update(dt, v, contourOn = false, tracks = null) {
     const dx = v * dt;
     for (const p of this.platforms) p.x -= dx;
     for (const w of this.walls) w.x -= dx;
     this.platforms = this.platforms.filter(p => p.x + p.len > -80);
     this.walls = this.walls.filter(w => w.x > -80);
-    // 右端の先まで足場を補充（生成時の速度で隙間を決める）
-    let guard = 0;
-    while (this.platforms.length &&
-           this.platforms[this.platforms.length - 1].x +
-           this.platforms[this.platforms.length - 1].len < W + 240 && guard++ < 8) {
-      this.generateNext(Math.max(v, 300));
+    if (!this.platforms.length) this.reset();
+    if (contourOn && tracks) {
+      // 到達可能な実景線分を優先採用（連続する屋根をまとめて取り込むため最大3つ）
+      let guard = 0;
+      while (guard++ < 3 && this.tryAdoptScene(tracks, v)) { /* 採用が続く限り */ }
     }
+    // 補完: 実景ON時は右側を判断ゾーンとして残し、カバーが画面の78%を切ったら補う。
+    // 育ちかけの線分トラックがある間は補完を遅らせ、実景採用の機会を優先する。
+    // OFF時はv0.1どおり右端の先まで補充する
+    let horizon = W + 240;
+    if (contourOn) {
+      const maturing = tracks && tracks.some(t =>
+        !t.adopted && t.age >= 2 && t.missed === 0 && t.x * W / 192 > W * CFG.playerXRate + 100);
+      horizon = W * (maturing ? 0.60 : 0.78);
+    }
+    let guard = 0;
+    while (this.coverage().end < horizon && guard++ < 8)
+      this.generateNext(Math.max(v, 300), contourOn);
   }
-  // x位置で足場があるか。あればそのy、なければ null
-  groundYAt(x) {
-    for (const p of this.platforms)
-      if (x >= p.x && x <= p.x + p.len) return p.y;
-    return null;
+  // x位置の足場y。fromY指定時は「fromYより上（-14px超）」の足場を除き最も高いものを返す
+  // （重なった足場への着地判定用）。なければ null
+  groundYAt(x, fromY = null) {
+    let best = null;
+    for (const p of this.platforms) {
+      if (x < p.x || x > p.x + p.len) continue;
+      if (fromY !== null && p.y < fromY - 14) continue;
+      if (best === null || p.y < best) best = p.y;
+    }
+    return best;
+  }
+  // 接地中の支持足場: 現在の足元yの近傍（上28px〜下6px）にある足場。
+  // 小さな段差は乗り移り、大きな段差は落下／ジャンプで越える
+  groundNear(x, y) {
+    let best = null, bestDist = Infinity;
+    for (const p of this.platforms) {
+      if (x < p.x || x > p.x + p.len) continue;
+      const d = p.y - y;
+      if (d >= -28 && d <= 6 && Math.abs(d) < bestDist) { bestDist = Math.abs(d); best = p.y; }
+    }
+    return best;
   }
 }
 
@@ -466,7 +649,7 @@ class Player {
     }
 
     if (this.grounded) {
-      const gy = stage.groundYAt(this.x);
+      const gy = stage.groundNear(this.x, this.feetY);
       if (gy === null) {           // 足場が流れ去った → 落下開始（コヨーテ付与）
         this.grounded = false; this.coyote = CFG.coyoteTime; this.vy = 0;
         if (this.jumpsUsed === 0) this.jumpsUsed = 1;  // 落下後は2段目のみ可
@@ -483,8 +666,8 @@ class Player {
       this.vy += g * dt;
       this.feetY += this.vy * dt;
       if (this.vy >= 0) {          // 着地判定（足場を上から踏んだ時だけ）
-        const gy = stage.groundYAt(this.x);
-        if (gy !== null && prevFeet <= gy + 14 && this.feetY >= gy) {
+        const gy = stage.groundYAt(this.x, prevFeet);
+        if (gy !== null && this.feetY >= gy) {
           this.feetY = gy; this.vy = 0; this.grounded = true;
           this.jumpsUsed = 0; this.squash = 1;
         }
@@ -563,16 +746,28 @@ class Player {
 class Renderer {
   constructor() {
     this.farOff = 0; this.midOff = 0; this.nearOff = 0; this.cloudOff = 0; this.tieOff = 0;
+    // デモ風景はオフスクリーンに描き、表示と実景足場の検出入力の両方に使う（v0.2）
+    this.scenery = document.createElement("canvas");
+    this.sctx = this.scenery.getContext("2d");
+    this.sceneryGrad = null;
+  }
+  resizeScenery() {
+    this.scenery.width = Math.max(1, W); this.scenery.height = Math.max(1, H);
+    this.sceneryGrad = this.sctx.createLinearGradient(0, 0, 0, H);
+    this.sceneryGrad.addColorStop(0, "#38bdf8"); this.sceneryGrad.addColorStop(0.55, "#bae6fd");
+    this.sceneryGrad.addColorStop(0.8, "#fef3c7"); this.sceneryGrad.addColorStop(1, "#fde68a");
   }
   advance(dt, v) {
     this.cloudOff += (v * 0.05 + 4) * dt;
     this.farOff += v * 0.16 * dt;
-    this.midOff += v * 0.45 * dt;
-    this.nearOff += v * 0.88 * dt;
+    // 中景の建物は世界速度と同じ速さで流す（屋根の線が足場になった時に景色とずれないため）
+    this.midOff += v * 1.0 * dt;
+    this.nearOff += v * 1.12 * dt;
     this.tieOff += v * dt;
   }
   drawDemoScenery() {
-    ctx.fillStyle = skyGrad; ctx.fillRect(0, 0, W, H);
+    const ctx = this.sctx;
+    ctx.fillStyle = this.sceneryGrad; ctx.fillRect(0, 0, W, H);
     // 太陽
     ctx.fillStyle = "rgba(253,224,71,0.95)";
     ctx.beginPath(); ctx.arc(W * 0.82, H * 0.16, 34, 0, Math.PI * 2); ctx.fill();
@@ -602,7 +797,8 @@ class Renderer {
     ctx.lineTo(W, H * 0.74); ctx.closePath(); ctx.fill();
     // 遠景ビル群・中景建物（多層パララックス）
     this.drawBuildings(this.farOff, 92, H * 0.78, H * 0.10, H * 0.34, "rgba(90,120,175,0.75)", 1000, false);
-    this.drawBuildings(this.midOff, 132, H * 0.86, H * 0.12, H * 0.40, "rgba(45,62,99,0.92)", 5000, true);
+    // 中景は屋根が足場になるため、検出可能な幅（解析24px以上）と到達可能な高さ差に寄せる
+    this.drawBuildings(this.midOff, 168, H * 0.86, H * 0.16, H * 0.38, "rgba(45,62,99,0.92)", 5000, true);
     // 地面と線路
     ctx.fillStyle = "#26324a"; ctx.fillRect(0, H * 0.88, W, H * 0.12);
     ctx.fillStyle = "rgba(15,23,42,0.9)";
@@ -615,6 +811,7 @@ class Renderer {
     this.drawPoles();
   }
   drawBuildings(offset, segW, baseY, minH, maxH, color, seed, windows) {
+    const ctx = this.sctx;
     ctx.fillStyle = color;
     const i0 = Math.floor(offset / segW);
     for (let i = i0; i < i0 + Math.ceil(W / segW) + 2; i++) {
@@ -634,6 +831,7 @@ class Renderer {
     }
   }
   drawPoles() {
+    const ctx = this.sctx;
     const span = 360, topY = H * 0.26, botY = H * 0.99;
     const i0 = Math.floor(this.nearOff / span);
     const xs = [];
@@ -655,15 +853,22 @@ class Renderer {
       ctx.fillRect(x - 30, topY + 26, 60, 6);
     }
   }
-  drawStage(stage) {
+  drawStage(stage, contourOn = false) {
     for (const p of stage.platforms) {
-      // 足場の下の薄い面（着地点の読み取り補助）
+      if (contourOn && p.kind !== "scene") {
+        // 補完の手続き足場: 薄い破線（実景の線ではないことが分かる見た目）
+        ctx.strokeStyle = "rgba(165,243,252,0.45)"; ctx.lineWidth = 2.5; ctx.lineCap = "round";
+        ctx.setLineDash([10, 8]);
+        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x + p.len, p.y); ctx.stroke();
+        ctx.setLineDash([]);
+        continue;
+      }
+      // 実景足場（景色の線に重なる明るい実線＋発光）／OFF時の手続き足場
       ctx.fillStyle = "rgba(34,211,238,0.07)";
       ctx.fillRect(p.x, p.y, p.len, H - p.y);
-      // 発光ガイド線
-      ctx.strokeStyle = "rgba(34,211,238,0.35)"; ctx.lineWidth = 11; ctx.lineCap = "round";
+      ctx.strokeStyle = "rgba(34,211,238,0.4)"; ctx.lineWidth = 11; ctx.lineCap = "round";
       ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x + p.len, p.y); ctx.stroke();
-      ctx.strokeStyle = "#a5f3fc"; ctx.lineWidth = 4;
+      ctx.strokeStyle = p.kind === "scene" ? "#ffffff" : "#a5f3fc"; ctx.lineWidth = 4;
       ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x + p.len, p.y); ctx.stroke();
     }
     for (const w of stage.walls) {
@@ -681,7 +886,9 @@ class Renderer {
 /* ---------- 6. GameState / メインループ / UI配線 ---------- */
 const demoSource = new DemoSource();
 const cameraSource = new CameraSource();
+const analysis = new AnalysisFrame();
 const estimator = new SpeedEstimator();
+const detector = new ContourDetector();
 const stage = new StageGenerator();
 const player = new Player();
 const renderer = new Renderer();
@@ -690,6 +897,7 @@ const game = {
   state: "title",        // title | playing | gameover
   mode: "demo",          // demo | camera
   v: 0,                  // 現在の世界速度 [px/s]
+  contour: true,         // 実景足場（v0.2、既定ON）
   distPx: 0, bestM: 0,
   wakeLock: null,
 };
@@ -706,7 +914,7 @@ function releaseWakeLock() {
 function startGame(mode) {
   game.mode = mode; game.state = "playing";
   game.v = 0; game.distPx = 0;
-  demoSource.reset(); estimator.reset();
+  demoSource.reset(); estimator.reset(); detector.reset();
   stage.reset(); player.reset();
   document.body.classList.add("playing");
   $("titleScreen").style.display = "none";
@@ -755,6 +963,15 @@ $("cameraBtn").addEventListener("click", async () => {
 $("monoToggle").addEventListener("change", e => {
   video.style.filter = e.target.checked ? "grayscale(1) contrast(1.15)" : "";
 });
+// 実景足場トグル（デモ／カメラ共通、既定ON）。OFFでv0.1挙動に戻る
+function setContour(on) {
+  game.contour = on;
+  $("contourDemoToggle").checked = on;
+  $("contourCamToggle").checked = on;
+  if (!on) { detector.reset(); stage.removeSceneAhead(player.x); }
+}
+$("contourDemoToggle").addEventListener("change", e => setContour(e.target.checked));
+$("contourCamToggle").addEventListener("change", e => setContour(e.target.checked));
 $("hudRetryBtn").addEventListener("click", () => startGame(game.mode));
 $("hudTitleBtn").addEventListener("click", toTitle);
 $("retryBtn").addEventListener("click", e => { e.stopPropagation(); startGame(game.mode); });
@@ -774,6 +991,7 @@ window.addEventListener("pointercancel", () => player.release());
 canvas.addEventListener("contextmenu", e => e.preventDefault());
 
 let lastT = performance.now(), hudTimer = 0;
+let analysisAccum = 0, analysisSince = 0;   // 解析は最大30回/秒（速度推定と線検出で共有）
 function frame(now) {
   requestAnimationFrame(frame);
   let dt = (now - lastT) / 1000; lastT = now;
@@ -783,12 +1001,29 @@ function frame(now) {
   if (game.state === "playing" || game.state === "gameover") {
     // 速度取得（ゲームオーバー中も背景は流れ続ける）
     if (game.mode === "demo") game.v = demoSource.speed(dt);
-    else game.v = estimator.update(dt);
+
+    // 解析フレーム: 共有グレースケールを取り、速度推定（カメラ）と水平線検出を行う
+    analysisAccum += dt; analysisSince += dt;
+    if (analysisAccum >= 1 / 30) {
+      analysisAccum = 0;
+      const dtMeas = Math.max(1 / 120, analysisSince); analysisSince = 0;
+      let gray = null;
+      if (game.mode === "camera" && cameraSource.ready) {
+        gray = analysis.capture(video, video.videoWidth, video.videoHeight);
+        game.v = estimator.analyze(gray, dtMeas);
+      } else if (game.mode === "demo") {
+        gray = analysis.capture(renderer.scenery, W, H);
+      }
+      if (gray && game.contour) {
+        const shiftPx = -(game.v * dtMeas) * (192 / Math.max(1, W));
+        detector.update(gray, shiftPx);
+      }
+    }
 
     if (game.state === "playing") {
       if (game.v > CFG.stopSpeed) {
         // 通常時: 世界とプレイヤーを進める
-        stage.update(dt, game.v);
+        stage.update(dt, game.v, game.contour, detector.tracks);
         player.update(dt, game.v, stage);
         game.distPx += game.v * dt;
       } else {
@@ -798,7 +1033,7 @@ function frame(now) {
       }
       if (player.dead) gameOver();
     } else {
-      stage.update(dt, game.v);
+      stage.update(dt, game.v, game.contour, detector.tracks);
     }
     renderer.advance(dt, game.v);
   }
@@ -808,9 +1043,10 @@ function frame(now) {
     ctx.clearRect(0, 0, W, H);        // 背景はDOMのvideo（coverフィット）
   } else {
     renderer.drawDemoScenery();
+    ctx.drawImage(renderer.scenery, 0, 0, W, H);
   }
   if (game.state !== "title") {
-    renderer.drawStage(stage);
+    renderer.drawStage(stage, game.contour);
     player.draw(game.v);
   }
 
