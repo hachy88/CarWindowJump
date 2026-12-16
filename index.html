@@ -109,7 +109,7 @@
 <!-- HUD -->
 <div id="hud">
   <div class="hudBox">
-    <div><span id="distLabel">0</span> m　<span id="modeLabel">デモ</span></div>
+    <div><span id="distLabel">0</span> m　<span id="dirLabel">▶</span> <span id="modeLabel">デモ</span></div>
     <div id="speedBarWrap"><div id="speedBar"></div></div>
     <div id="speedLabel" style="font-size:.78rem;color:#cbd5e1;">0 km/h</div>
   </div>
@@ -125,6 +125,7 @@
   <label>速度 <input id="speedSlider" type="range" min="0" max="1000" step="10" value="420"></label>
   <label><input id="autoToggle" type="checkbox"> 自動加減速（疑似ダイヤ）</label>
   <label><input id="contourDemoToggle" type="checkbox" checked> 実景足場</label>
+  <label><input id="dirToggle" type="checkbox"> 左向き（左窓）</label>
 </div>
 <!-- カメラ用コントロール -->
 <div id="cameraPanel" class="ctrlPanel">
@@ -149,8 +150,11 @@
 <script>
 "use strict";
 /* ============================================================
-   車窓ランナー v0.2（単一ファイル / 外部ライブラリなし）
-   設計書: docs/design.md / docs/v02-contour-platforms.md
+   車窓ランナー v0.3（単一ファイル / 外部ライブラリなし）
+   設計書: docs/design.md / docs/v02-contour-platforms.md / docs/v03-bidirectional.md
+   左右両方向は座標ミラー方式: 内部世界は常に右向きで、左向き時は描画と
+   カメラ解析入力（グレースケール）を左右反転する。足場生成・輪郭採用・
+   棒人間の向きは内部ロジックのまま両方向で働く。
    モジュール分割:
      0. Config / Utils
      1. InputSource（DemoSource / CameraSource）
@@ -301,6 +305,15 @@ class AnalysisFrame {
       this.gray[i] = img[idx] * 0.299 + img[idx + 1] * 0.587 + img[idx + 2] * 0.114;
     return this.gray;
   }
+  // 左右反転したグレースケール（左向き時、検出器へ内部座標系で渡すため v0.3）
+  flipGray(gray) {
+    if (!this.flipped) this.flipped = new Float32Array(this.AW * this.AH);
+    for (let y = 0; y < this.AH; y++) {
+      const row = y * this.AW;
+      for (let x = 0; x < this.AW; x++) this.flipped[row + x] = gray[row + this.AW - 1 - x];
+    }
+    return this.flipped;
+  }
 }
 
 /* ---------- 2. SpeedEstimator（設計書§4: 1次元相関方式） ---------- */
@@ -392,17 +405,18 @@ class SpeedEstimator {
       this.lastDx *= 0.85;
       dx = this.lastDx;
     }
-    // 画面px/sへ換算。逆向きの流れ（dx>0）は停車扱い（§4-5）
+    // 画面px/sへ換算（符号付き v0.3）。dx<0（景色が左へ流れる）= 右向き進行で正、
+    // dx>0（景色が右へ流れる）= 左向き進行で負。大きさの換算・上限は従来どおり
     let vRaw = 0;
-    if (dx < -0.05) vRaw = Math.abs(dx) * (W / this.AW) / dtMeas;
-    vRaw = Math.min(vRaw, CFG.maxSpeed);
+    if (Math.abs(dx) > 0.05) vRaw = -dx * (W / this.AW) / dtMeas;
+    vRaw = clamp(vRaw, -CFG.maxSpeed, CFG.maxSpeed);
     // 平滑化: 直近3値の中央値 → EMA α=0.35（§4-6）
     this.history.push(vRaw);
     if (this.history.length > 3) this.history.shift();
     const med = median(this.history);
     this.v += 0.35 * (med - this.v);
-    if (this.v < CFG.deadZone) this.v = 0;
-    return this.v;
+    if (Math.abs(this.v) < CFG.deadZone) this.v = 0;
+    return this.v;   // 符号付き速度。dir判定と大きさ分離は呼び出し側で行う
   }
 }
 
@@ -500,7 +514,7 @@ class ContourDetector {
 
 /* ---------- 3. StageGenerator（設計書§5: 手続き生成 ＋ v0.2実景採用） ---------- */
 class StageGenerator {
-  constructor() { this.platforms = []; this.walls = []; }
+  constructor() { this.platforms = []; this.walls = []; this.wallGrace = 0; }
   reset() {
     this.platforms = [{ x: -60, y: H * 0.72, len: W * 0.95 + 120, kind: "proc" }];
     this.walls = [];
@@ -527,7 +541,7 @@ class StageGenerator {
     const plat = { x: last.x + last.len + gap, y, len, kind: "proc" };
     this.platforms.push(plat);
     // 壁（垂直障害物）: 手続き足場上に時々。着地直後に当たらない位置・越えられる高さ
-    if (len > 320 && Math.random() < 0.38) {
+    if (len > 320 && this.wallGrace <= 0 && Math.random() < 0.38) {
       const h = rand(46, 92);   // 単ジャンプ到達高（≒100px）で越えられる
       const offset = rand(170, len - 70);
       this.walls.push({ x: plat.x + offset, baseY: plat.y, h, w: 10 });
@@ -568,7 +582,17 @@ class StageGenerator {
     this.platforms = this.platforms.filter(p => !(p.kind === "scene" && p.x > playerX + 40));
     for (const p of this.platforms) if (p.kind === "scene") p.kind = "proc";
   }
+  // 方向反転時の再構築（v0.3）: 前方の足場・壁を作り直し、反転直後の即死を避ける。
+  // プレイヤーの足元に長い足場を敷き、壁は1.5秒出さない
+  rebuildForFlip(feetY) {
+    const y = clamp(feetY, H * 0.42, H * 0.86);
+    this.platforms = [{ x: -60, y, len: W * 0.95 + 120, kind: "proc" }];
+    this.walls = [];
+    this.wallGrace = 1.5;
+    return y;
+  }
   update(dt, v, contourOn = false, tracks = null) {
+    this.wallGrace = Math.max(0, this.wallGrace - dt);
     const dx = v * dt;
     for (const p of this.platforms) p.x -= dx;
     for (const w of this.walls) w.x -= dx;
@@ -898,6 +922,8 @@ const game = {
   mode: "demo",          // demo | camera
   v: 0,                  // 現在の世界速度 [px/s]
   contour: true,         // 実景足場（v0.2、既定ON）
+  dir: 1,                // 進行方向 +1右向き / -1左向き（v0.3、座標ミラー）
+  flipTimer: 0,          // 逆向き流れの持続時間（反転ヒステリシス用）
   distPx: 0, bestM: 0,
   wakeLock: null,
 };
@@ -913,7 +939,9 @@ function releaseWakeLock() {
 
 function startGame(mode) {
   game.mode = mode; game.state = "playing";
-  game.v = 0; game.distPx = 0;
+  game.v = 0; game.distPx = 0; game.flipTimer = 0;
+  if (mode === "demo") game.dir = $("dirToggle").checked ? -1 : 1;
+  // カメラは直前のdirを保持し、流れの符号で自動判定する（反転はヒステリシス付き）
   demoSource.reset(); estimator.reset(); detector.reset();
   stage.reset(); player.reset();
   document.body.classList.add("playing");
@@ -971,6 +999,29 @@ function setContour(on) {
   if (!on) { detector.reset(); stage.removeSceneAhead(player.x); }
 }
 $("contourDemoToggle").addEventListener("change", e => setContour(e.target.checked));
+// 方向反転（v0.3）: 内部世界は右向きのまま、描画・解析入力の反転だけを切り替える。
+// 前方の足場・壁を作り直し、プレイヤーを足場に立たせて即死を避ける
+function flipDir(newDir) {
+  if (newDir === game.dir) return;
+  game.dir = newDir; game.flipTimer = 0;
+  detector.reset();
+  player.feetY = stage.rebuildForFlip(player.feetY);
+  player.vy = 0; player.grounded = true; player.jumpsUsed = 0; player.dead = false;
+}
+// カメラ自動判定: 逆向きの流れが120px/s超で0.5秒持続したら反転。
+// 停車・低速・ノイズでは直前のdirを保持する
+function updateDirAuto(signedV, dtMeas) {
+  if (signedV * game.dir < -120) {
+    game.flipTimer += dtMeas;
+    if (game.flipTimer >= 0.5) flipDir(-game.dir);
+  } else {
+    game.flipTimer = 0;
+  }
+}
+$("dirToggle").addEventListener("change", e => {
+  if (game.mode === "demo" && game.state === "playing") flipDir(e.target.checked ? -1 : 1);
+  else game.dir = e.target.checked ? -1 : 1;
+});
 $("contourCamToggle").addEventListener("change", e => setContour(e.target.checked));
 $("hudRetryBtn").addEventListener("click", () => startGame(game.mode));
 $("hudTitleBtn").addEventListener("click", toTitle);
@@ -1010,8 +1061,13 @@ function frame(now) {
       let gray = null;
       if (game.mode === "camera" && cameraSource.ready) {
         gray = analysis.capture(video, video.videoWidth, video.videoHeight);
-        game.v = estimator.analyze(gray, dtMeas);
+        const signedV = estimator.analyze(gray, dtMeas);
+        if (game.state === "playing") updateDirAuto(signedV, dtMeas);
+        game.v = Math.abs(signedV);
+        // 左向き時は検出器へ左右反転した映像を渡し、内部座標系で線分を拾う
+        if (game.dir < 0) gray = analysis.flipGray(gray);
       } else if (game.mode === "demo") {
+        // デモ風景は内部座標系（右向き）で描かれるため反転不要。表示側でミラーする
         gray = analysis.capture(renderer.scenery, W, H);
       }
       if (gray && game.contour) {
@@ -1038,17 +1094,22 @@ function frame(now) {
     renderer.advance(dt, game.v);
   }
 
-  // 描画
+  // 描画（左向き時は全体を左右ミラー。カメラ映像自体は反転せず、
+  // 足場・棒人間だけを反転して景色の線に合わせる v0.3）
   if (game.mode === "camera" && game.state !== "title") {
     ctx.clearRect(0, 0, W, H);        // 背景はDOMのvideo（coverフィット）
   } else {
     renderer.drawDemoScenery();
-    ctx.drawImage(renderer.scenery, 0, 0, W, H);
   }
+  ctx.save();
+  if (game.dir < 0 && game.state !== "title") { ctx.translate(W, 0); ctx.scale(-1, 1); }
+  if (!(game.mode === "camera" && game.state !== "title"))
+    ctx.drawImage(renderer.scenery, 0, 0, W, H);
   if (game.state !== "title") {
     renderer.drawStage(stage, game.contour);
     player.draw(game.v);
   }
+  ctx.restore();
 
   // HUD更新（約10回/秒）
   hudTimer += dt;
@@ -1056,6 +1117,7 @@ function frame(now) {
     hudTimer = 0;
     const m = Math.floor(game.distPx / W * CFG.screenMeters);
     $("distLabel").textContent = String(m);
+    $("dirLabel").textContent = game.dir > 0 ? "▶" : "◀";
     const kmh = game.v / W * CFG.screenMeters * 3.6;
     $("speedLabel").textContent =
       game.v <= CFG.stopSpeed ? "停車中" : `${Math.round(kmh)} km/h`;
