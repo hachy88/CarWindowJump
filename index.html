@@ -95,6 +95,7 @@
     </div>
     <div class="notice">
       🔒 カメラ映像はあなたの端末の中だけで処理され、外部に送信・保存されることはありません。<br>
+      💡 反射が強い時は、カメラをガラスに近づけてみてね。<br>
       <b>⚠ 運転中・歩行中は遊ばないでください。</b>乗客として座った状態で、周囲に配慮して遊んでください。
     </div>
     <div class="btnRow">
@@ -126,11 +127,13 @@
   <label><input id="autoToggle" type="checkbox"> 自動加減速（疑似ダイヤ）</label>
   <label><input id="contourDemoToggle" type="checkbox" checked> 実景足場</label>
   <label><input id="dirToggle" type="checkbox"> 左向き（左窓）</label>
+  <label><input id="soundDemoToggle" type="checkbox" checked> 🔊音</label>
 </div>
 <!-- カメラ用コントロール -->
 <div id="cameraPanel" class="ctrlPanel">
   <label><input id="monoToggle" type="checkbox"> モノクロ表示</label>
   <label><input id="contourCamToggle" type="checkbox" checked> 実景足場</label>
+  <label><input id="soundCamToggle" type="checkbox" checked> 🔊音</label>
 </div>
 
 <!-- ゲームオーバー -->
@@ -150,8 +153,8 @@
 <script>
 "use strict";
 /* ============================================================
-   車窓ランナー v0.3（単一ファイル / 外部ライブラリなし）
-   設計書: docs/design.md / docs/v02-contour-platforms.md / docs/v03-bidirectional.md
+   車窓ランナー v0.4（単一ファイル / 外部ライブラリなし）
+   設計書: docs/design.md / docs/v02-contour-platforms.md / docs/v03-bidirectional.md / docs/v04-reflection-small-flip-sound.md
    左右両方向は座標ミラー方式: 内部世界は常に右向きで、左向き時は描画と
    カメラ解析入力（グレースケール）を左右反転する。足場生成・輪郭採用・
    棒人間の向きは内部ロジックのまま両方向で働く。
@@ -181,9 +184,16 @@ const CFG = {
   stopSpeed: 8,           // 世界が止まる速度 [px/s]
   gapTimeMin: 0.35, gapTimeMax: 0.75,  // 隙間の時間換算 [s]
   screenMeters: 20,       // 画面幅 ≒ 20m
+  playerScale: 0.5,       // 棒人間の寸法スケール（全長約44px。景色は20-30m先 v0.4）
+  phaseDiv: 22,           // 足の位相速度の除数（小さいほど高速回転＝疾走感 v0.4）
+  flipTime: 0.45,         // 2段ジャンプ前転の所要時間 [s]（v0.4）
   // 実景足場（v0.2）: 検出・採用の調整値
   contour: {
-    gradThresh: 26,       // 縦勾配の強さしきい値（輝度差）
+    bgAlpha: 0.025,       // 背景EMA係数（静止した反射を吸収する速さ v0.4）
+    gradPct: 0.98,        // 適応しきい値: 勾配強度分布のこの分位点を基準にする
+    gradFactor: 0.45,     // 同: 分位点に掛ける係数
+    gradMin: 8,           // 同: 下限（ノイズだけの画面で暴れない）
+    gradMax: 28,          // 同: 上限（強いエッジばかりでも拾いすぎない）
     minRun: 24,           // 水平ランの最小長 [解析px]
     minAge: 3,            // 採用に必要な持続フレーム数（解析フレーム）
     rowMinRate: 0.30,     // 検出対象の縦範囲（画面高比。空・電線の上部を除外）
@@ -425,14 +435,53 @@ class SpeedEstimator {
 // 世界速度ぶん左へ流れる前提でフレーム間対応付けする。3フレーム以上持続した
 // ものだけが足場候補になる（手ブレ・ノイズは持続フィルタで落とす）。
 class ContourDetector {
-  constructor() { this.AW = 192; this.AH = 108; this.tracks = []; }
-  reset() { this.tracks = []; }
+  constructor() {
+    this.AW = 192; this.AH = 108; this.tracks = [];
+    this.bg = null;   // 時間方向EMA背景モデル（v0.4 反射対策）
+    this.diff = new Float32Array(this.AW * this.AH);
+    this.grad = new Float32Array(this.AW * this.AH);
+    this.lastThresh = 0;
+  }
+  reset() { this.tracks = []; this.bg = null; }
 
-  // グレースケールから線分候補 [{x,y,len,sign,score}]（解析座標）を抽出する
+  // 背景差分入力を作る（v0.4）: 反射像はフレーム内でほぼ静止し景色だけが流れる。
+  // ゆっくり更新するEMA背景との絶対差分を検出入力にすると、静止した反射の輪郭は
+  // 背景に吸収されて消え、流れる景色のエッジだけが残る
+  diffInput(gray) {
+    if (!this.bg) { this.bg = Float32Array.from(gray); this.diff.fill(0); return this.diff; }
+    const a = CFG.contour.bgAlpha;
+    for (let i = 0; i < gray.length; i++) {
+      const d = gray[i] - this.bg[i];
+      this.diff[i] = Math.abs(d);
+      this.bg[i] += a * d;
+    }
+    return this.diff;
+  }
+
+  // 背景差分画像から線分候補 [{x,y,len,sign,score}]（解析座標）を抽出する。
+  // 勾配しきい値は強度分布のパーセンタイル基準で適応させる（v0.4）:
+  // 反射で全体のコントラストが落ちても相対的に強いエッジを拾い、下限・上限で暴れを防ぐ
   extract(gray) {
     const AW = this.AW, C = CFG.contour;
     const y0 = Math.max(1, Math.floor(this.AH * C.rowMinRate));
     const y1 = Math.min(this.AH - 2, Math.floor(this.AH * C.rowMaxRate));
+    // 1パス目: 縦勾配を計算し、強度分布から適応しきい値を決める
+    const hist = new Int32Array(256);
+    let histN = 0;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = 1; x < AW - 1; x++) {
+        const up = gray[(y - 1) * AW + x - 1] + 2 * gray[(y - 1) * AW + x] + gray[(y - 1) * AW + x + 1];
+        const dn = gray[(y + 1) * AW + x - 1] + 2 * gray[(y + 1) * AW + x] + gray[(y + 1) * AW + x + 1];
+        const g = (dn - up) / 4;
+        this.grad[y * AW + x] = g;
+        hist[Math.min(255, Math.round(Math.abs(g)))]++; histN++;
+      }
+    }
+    let cum = 0, q = 0;
+    for (let b = 0; b < 256; b++) { cum += hist[b]; if (cum >= histN * C.gradPct) { q = b; break; } }
+    const thresh = clamp(q * C.gradFactor, C.gradMin, C.gradMax);
+    this.lastThresh = thresh;
+    // 2パス目: 符号が揃う水平ランを抽出する
     const cands = [];
     for (let y = y0; y <= y1; y++) {
       let runStart = -1, runSign = 0, runSum = 0, runCnt = 0, gap = 0;
@@ -446,11 +495,8 @@ class ContourDetector {
         runStart = -1; runSign = 0; runSum = 0; runCnt = 0; gap = 0;
       };
       for (let x = 1; x < AW - 1; x++) {
-        // 縦勾配（横方向 [1,2,1]/4 平滑化つき中央差分）
-        const up = gray[(y - 1) * AW + x - 1] + 2 * gray[(y - 1) * AW + x] + gray[(y - 1) * AW + x + 1];
-        const dn = gray[(y + 1) * AW + x - 1] + 2 * gray[(y + 1) * AW + x] + gray[(y + 1) * AW + x + 1];
-        const g = (dn - up) / 4;
-        const strong = Math.abs(g) >= C.gradThresh;
+        const g = this.grad[y * AW + x];
+        const strong = Math.abs(g) >= thresh;
         const sign = g > 0 ? 1 : -1;
         if (strong && runStart >= 0 && sign === runSign) {
           runSum += Math.abs(g); runCnt++; gap = 0;
@@ -479,7 +525,7 @@ class ContourDetector {
 
   // 解析フレームごとに呼ぶ。shiftPx は前回解析から景色が動いた量 [解析px、左向きが負]
   update(gray, shiftPx) {
-    const cands = this.extract(gray);
+    const cands = this.extract(this.diffInput(gray));   // 反射対策の背景差分を通す（v0.4）
     for (const t of this.tracks) { t.predX = t.x + shiftPx; t.missed++; t.matched = false; }
     // スコアの高い候補から順に、予測位置に最も近いトラックへ対応付ける
     for (const c of cands) {
@@ -650,6 +696,7 @@ class Player {
     this.coyote = 0; this.buffer = 0;
     this.holding = false; this.holdTime = 0;
     this.squash = 0; this.phase = 0; this.dead = false;
+    this.flipT = 1;   // 前転の進行 0..1（1=回転なし。2段ジャンプで0から回す v0.4）
   }
   get x() { return W * CFG.playerXRate; }
   press() { this.buffer = CFG.bufferTime; this.holding = true; }
@@ -666,9 +713,12 @@ class Player {
       if (this.grounded || this.coyote > 0) {
         this.vy = -CFG.jumpVel; this.grounded = false;
         this.jumpsUsed = 1; this.buffer = 0; this.coyote = 0; this.holdTime = 0;
+        sfx.jump(false);
       } else if (this.jumpsUsed < 2) {
         this.vy = -CFG.doubleJumpVel; this.jumpsUsed = 2;
         this.buffer = 0; this.holdTime = 0;
+        this.flipT = 0;   // 2段目は前転（v0.4）
+        sfx.jump(true);
       }
     }
 
@@ -694,15 +744,19 @@ class Player {
         if (gy !== null && this.feetY >= gy) {
           this.feetY = gy; this.vy = 0; this.grounded = true;
           this.jumpsUsed = 0; this.squash = 1;
+          this.flipT = 1;   // 着地で前転をリセット（回転途中でも姿勢を戻す）
+          sfx.land();
         }
       }
     }
-    // 走行位相は距離連動（停車中はゆっくり足踏み）
-    this.phase += (Math.max(v, 55) * dt) / 40;
+    // 前転の進行（着地でリセットされる）
+    if (this.flipT < 1) this.flipT = Math.min(1, this.flipT + dt / CFG.flipTime);
+    // 走行位相は距離連動。小さな歩幅で高速回転させて疾走感を出す（v0.4）
+    this.phase += (Math.max(v, 55) * dt) / CFG.phaseDiv;
     // 壁衝突判定
     for (const w of stage.walls) {
       const top = w.baseY - w.h;
-      if (Math.abs(w.x - this.x) < 16 && this.feetY > top + 8 && this.feetY - 66 < w.baseY) {
+      if (Math.abs(w.x - this.x) < 10 && this.feetY > top + 6 && this.feetY - 40 < w.baseY) {
         this.dead = true; return;
       }
     }
@@ -710,15 +764,22 @@ class Player {
   }
 
   // 棒人間描画（関節手続きアニメーション）
+  // 前転の回転角 [rad]。内部座標は常に右向きなので時計回り（前転）でよく、
+  // 左向き時は描画ミラーで回転方向も自動で反転する（v0.4）
+  get flipAngle() {
+    if (this.flipT >= 1) return 0;
+    const t = this.flipT;
+    return Math.PI * 2 * (t * t * (3 - 2 * t));   // smoothstepで緩急をつける
+  }
   draw(v) {
-    const x = this.x;
+    const x = this.x, S = CFG.playerScale;   // 全長約44pxへ小型化（v0.4）
     const squashY = 1 - 0.24 * this.squash, squashX = 1 + 0.18 * this.squash;
     const lean = this.grounded ? clamp(v / CFG.maxSpeed, 0, 1) * 0.34 : 0.16;
-    const hipY = this.feetY - 36 * squashY;
+    const hipY = this.feetY - 36 * S * squashY;
     const hipX = x;
-    const shX = hipX + Math.sin(lean) * 30 * squashX;
-    const shY = hipY - Math.cos(lean) * 30 * squashY;
-    const headX = shX + Math.sin(lean) * 13, headY = shY - Math.cos(lean) * 13;
+    const shX = hipX + Math.sin(lean) * 30 * S * squashX;
+    const shY = hipY - Math.cos(lean) * 30 * S * squashY;
+    const headX = shX + Math.sin(lean) * 13 * S, headY = shY - Math.cos(lean) * 13 * S;
 
     // 手足の関節角
     let legA, legB, armA, armB;  // [付け根角, 膝/肘の曲げ] 前後2本ずつ
@@ -728,6 +789,9 @@ class Player {
       legB = [-s * 0.95, Math.max(0, c) * 1.15];
       armA = [-s * 0.85 - 0.2, 0.9 + Math.max(0, s) * 0.5];
       armB = [s * 0.85 - 0.2, 0.9 + Math.max(0, -s) * 0.5];
+    } else if (this.flipT < 1) {   // 前転中: 体を丸める（抱え込み）
+      legA = [1.15, 1.9]; legB = [0.85, 2.1];
+      armA = [0.9, 2.0]; armB = [1.25, 1.7];
     } else if (this.vy < 0) {   // 上昇中: 手足を伸ばす
       legA = [0.75, 0.55]; legB = [-0.65, 0.25];
       armA = [-2.45, 0.35]; armB = [0.9, 0.7];
@@ -740,10 +804,10 @@ class Player {
       const a2 = ang - bend * bendDir;
       return [kx, ky, kx + Math.sin(a2) * len2, ky + Math.cos(a2) * len2];
     };
-    const legs = [limb(hipX, hipY, 19, 19, legA[0] + lean * 0.4, legA[1], 1),
-                  limb(hipX, hipY, 19, 19, legB[0] + lean * 0.4, legB[1], 1)];
-    const arms = [limb(shX, shY, 15, 14, armA[0] + lean * 0.5, armA[1], -1),
-                  limb(shX, shY, 15, 14, armB[0] + lean * 0.5, armB[1], -1)];
+    const legs = [limb(hipX, hipY, 19 * S, 19 * S, legA[0] + lean * 0.4, legA[1], 1),
+                  limb(hipX, hipY, 19 * S, 19 * S, legB[0] + lean * 0.4, legB[1], 1)];
+    const arms = [limb(shX, shY, 15 * S, 14 * S, armA[0] + lean * 0.5, armA[1], -1),
+                  limb(shX, shY, 15 * S, 14 * S, armB[0] + lean * 0.5, armB[1], -1)];
 
     const strokeFigure = (dx, dy, style, width) => {
       ctx.strokeStyle = style; ctx.lineWidth = width;
@@ -758,13 +822,66 @@ class Player {
       }
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(headX + dx, headY + dy, 9.5, 0, Math.PI * 2);
+      ctx.arc(headX + dx, headY + dy, 9.5 * S, 0, Math.PI * 2);
       ctx.stroke();
     };
-    strokeFigure(2.5, 2.5, "rgba(10,15,30,0.45)", 5.5);  // 薄い影
-    strokeFigure(0, 0, "#ffffff", 4.2);                    // 白線
+    // 前転は体の中心を軸に回す
+    ctx.save();
+    if (this.flipT < 1) {
+      const cx = x, cy = this.feetY - 44 * S;
+      ctx.translate(cx, cy); ctx.rotate(this.flipAngle); ctx.translate(-cx, -cy);
+    }
+    strokeFigure(1.5, 1.5, "rgba(10,15,30,0.45)", 3.4);  // 薄い影
+    strokeFigure(0, 0, "#ffffff", 2.6);                    // 白線
+    ctx.restore();
   }
 }
+
+/* ---------- 4.5 効果音（v0.4: WebAudio合成、外部ファイルなし） ---------- */
+// ジャンプ「ザッ」= ノイズ＋バンドパス掃引の風切り音。2段目は強く高く、着地は柔らかく。
+// AudioContextはユーザー操作で開始する。使えない環境では黙って無音（例外を出さない）
+const sfx = {
+  ctx: null, master: null, noiseBuf: null, muted: false,
+  unlock() {
+    try {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.ctx = new AC();
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.25;   // 音量は控えめに
+        this.master.connect(this.ctx.destination);
+        const len = Math.floor(this.ctx.sampleRate * 0.3);
+        this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+        const ch = this.noiseBuf.getChannelData(0);
+        for (let i = 0; i < len; i++) ch[i] = Math.random() * 2 - 1;
+      }
+      if (this.ctx.state === "suspended") this.ctx.resume();
+    } catch (e) { /* 音が出なくてもゲームは続ける */ }
+  },
+  // ノイズをバンドパス掃引で鳴らす共通部
+  whoosh(dur, f0, f1, peak, q) {
+    if (this.muted || !this.ctx || !this.noiseBuf) return;
+    try {
+      const t = this.ctx.currentTime;
+      const src = this.ctx.createBufferSource(); src.buffer = this.noiseBuf;
+      const bp = this.ctx.createBiquadFilter(); bp.type = "bandpass"; bp.Q.value = q;
+      bp.frequency.setValueAtTime(f0, t);
+      bp.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(peak, t + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(bp); bp.connect(g); g.connect(this.master);
+      src.start(t); src.stop(t + dur + 0.02);
+    } catch (e) { /* 無音で続行 */ }
+  },
+  jump(double) {
+    if (double) this.whoosh(0.22, 1600, 4200, 0.85, 1.1);   // 2段目: 強く高く
+    else this.whoosh(0.16, 1000, 2600, 0.55, 1.2);          // 1段目: ザッ
+  },
+  land() { this.whoosh(0.09, 700, 260, 0.28, 0.8); },        // 着地: 短く柔らかく
+};
 
 /* ---------- 5. Renderer ---------- */
 class Renderer {
@@ -974,8 +1091,9 @@ function gameOver() {
   $("gameOver").style.display = "flex";
 }
 
-$("demoBtn").addEventListener("click", () => { $("titleMsg").textContent = ""; startGame("demo"); });
+$("demoBtn").addEventListener("click", () => { sfx.unlock(); $("titleMsg").textContent = ""; startGame("demo"); });
 $("cameraBtn").addEventListener("click", async () => {
+  sfx.unlock();
   const msg = $("titleMsg");
   msg.style.color = "#bae6fd"; msg.textContent = "カメラを起動中… 許可を求められたら「許可」を押してね。";
   try {
@@ -996,8 +1114,18 @@ function setContour(on) {
   game.contour = on;
   $("contourDemoToggle").checked = on;
   $("contourCamToggle").checked = on;
-  if (!on) { detector.reset(); stage.removeSceneAhead(player.x); }
+  detector.reset();   // 背景モデルも作り直す（古い背景との差分で暴れないため v0.4）
+  if (!on) stage.removeSceneAhead(player.x);
 }
+// 音トグル（デモ／カメラ共通、既定ON＝音あり）
+function setSound(on) {
+  sfx.muted = !on;
+  $("soundDemoToggle").checked = on;
+  $("soundCamToggle").checked = on;
+  if (on) sfx.unlock();
+}
+$("soundDemoToggle").addEventListener("change", e => setSound(e.target.checked));
+$("soundCamToggle").addEventListener("change", e => setSound(e.target.checked));
 $("contourDemoToggle").addEventListener("change", e => setContour(e.target.checked));
 // 方向反転（v0.3）: 内部世界は右向きのまま、描画・解析入力の反転だけを切り替える。
 // 前方の足場・壁を作り直し、プレイヤーを足場に立たせて即死を避ける
@@ -1007,6 +1135,7 @@ function flipDir(newDir) {
   detector.reset();
   player.feetY = stage.rebuildForFlip(player.feetY);
   player.vy = 0; player.grounded = true; player.jumpsUsed = 0; player.dead = false;
+  player.flipT = 1;
 }
 // カメラ自動判定: 逆向きの流れが120px/s超で0.5秒持続したら反転。
 // 停車・低速・ノイズでは直前のdirを保持する
@@ -1035,6 +1164,7 @@ $("gameOver").addEventListener("pointerdown", e => {
 // ジャンプ入力はCanvas上のみ（UIボタン・パネル上では発火しない）
 canvas.addEventListener("pointerdown", e => {
   e.preventDefault();
+  sfx.unlock();
   if (game.state === "playing") player.press();
 });
 window.addEventListener("pointerup", () => player.release());
@@ -1084,7 +1214,7 @@ function frame(now) {
         game.distPx += game.v * dt;
       } else {
         // 停車中: 世界も落下判定も止まる（§5「電車が止まれば世界も止まる」）
-        player.phase += dt * 2.2;     // その場で足踏み
+        player.phase += dt * 4.0;     // その場で足踏み（小型化に比例して速く v0.4）
         player.buffer = Math.max(0, player.buffer - dt);
       }
       if (player.dead) gameOver();
