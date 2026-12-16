@@ -687,6 +687,136 @@ class StageGenerator {
   }
 }
 
+/* ---------- 3.5 スプライトシート棒人間（v0.5: うごくメモ帳風） ----------
+   起動時（初回描画時）にオフスクリーンCanvasへ全コマを描き込み、ゲーム中は
+   コマを切り替えて貼るだけにする。外部画像なし・単一HTML維持。
+   手描き感の核: コマごとの決定的ジッタ（ボイリング）＋補間なしの離散切り替え。
+   比率: 全長約44px、頭の直径は約1/4、胴短く脚長く（参考画像の比率）。 */
+const SPRITE_CELL = 64;          // 1コマの論理サイズ [px]
+const SPRITE_SS = 3;             // 生成時の拡大率（貼る時に縮小して線を滑らかに）
+const SPRITE_ANCHOR_X = 32;      // コマ内の足元中心x
+const SPRITE_ANCHOR_Y = 58;      // コマ内の足元y（頭頂はここから約44px上）
+const SPRITE_FRAMES = [
+  "run0", "run1", "run2", "run3", "run4", "run5", "run6", "run7",
+  "idle0", "idle1", "rise0", "rise1", "fall0", "fall1", "land", "tuck",
+];
+let spriteSheet = null;
+
+// コマごとのポーズ（関節角）。座標は足元原点・x右・y下、単位px
+function spritePose(name) {
+  const limb = (ox, oy, l1, l2, ang, bend) => {
+    const kx = ox + Math.sin(ang) * l1, ky = oy + Math.cos(ang) * l1;
+    const a2 = ang - bend;
+    return [[kx, ky], [kx + Math.sin(a2) * l2, ky + Math.cos(a2) * l2]];
+  };
+  const arm = (ox, oy, ang, bend) => {   // 肘は前へ曲がる
+    const ex = ox + Math.sin(ang) * 8, ey = oy + Math.cos(ang) * 8;
+    const a2 = ang + bend;
+    return [[ex, ey], [ex + Math.sin(a2) * 8, ey + Math.cos(a2) * 8]];
+  };
+  let lean = 0.05, hipY = -23.5, hipX = 0;
+  let legA, legB, armA, armB;   // [付け根角, 曲げ]
+  if (name.startsWith("run")) {
+    const t = Number(name.slice(3)) / 8 * Math.PI * 2;
+    const s = Math.sin(t), c = Math.cos(t);
+    lean = 0.22; hipY += -1.2 * Math.abs(c);   // 体の上下動
+    legA = [0.85 * s, Math.max(0, -c) * 1.3 + 0.15];
+    legB = [-0.85 * s, Math.max(0, c) * 1.3 + 0.15];
+    armA = [-0.7 * s - 0.1, 0.9 + Math.max(0, s) * 0.4];
+    armB = [0.7 * s - 0.1, 0.9 + Math.max(0, -s) * 0.4];
+  } else if (name === "idle0" || name === "idle1") {
+    const sway = name === "idle1" ? 1 : 0;     // 微妙な揺れの2コマ
+    lean = 0.03 + sway * 0.04; hipX = sway * 0.7; hipY += sway * 0.5;
+    legA = [0.09, 0.06]; legB = [-0.09, 0.06];
+    armA = [0.06 + sway * 0.1, 0.18]; armB = [-0.06 - sway * 0.08, 0.18];
+  } else if (name === "rise0" || name === "rise1") {
+    const hard = name === "rise0";
+    lean = hard ? 0.3 : 0.24;
+    legA = [hard ? 0.7 : 0.5, 0.5]; legB = [hard ? -0.6 : -0.4, 0.3];
+    armA = [hard ? 2.6 : 1.9, 0.3]; armB = [hard ? 2.1 : 1.5, 0.35];   // 腕を上げる
+  } else if (name === "fall0" || name === "fall1") {
+    const wide = name === "fall0";
+    lean = 0.12;
+    legA = [0.45, 0.7]; legB = [-0.35, wide ? 0.5 : 0.9];
+    armA = [wide ? 1.35 : 1.7, 0.2]; armB = [wide ? -1.35 : -1.1, 0.25]; // 手を広げる
+  } else if (name === "land") {
+    lean = 0.45; hipY = -19;                   // しゃがみ込み
+    legA = [0.55, 1.1]; legB = [-0.45, 1.2];
+    armA = [-0.7, 0.4]; armB = [-0.9, 0.4];
+  } else {   // tuck: 前転の抱え込み
+    lean = 0.9; hipY = -20;
+    legA = [1.1, 2.0]; legB = [0.8, 2.2];
+    armA = [1.2, -1.8]; armB = [1.5, -1.6];    // 膝を抱える
+  }
+  const hip = [hipX, hipY];
+  const sh = [hipX + Math.sin(lean) * 10, hipY - Math.cos(lean) * 10];
+  const head = [sh[0] + Math.sin(lean) * 6, sh[1] - Math.cos(lean) * 6];
+  return {
+    hip, sh, head, headR: 5.5,
+    legs: [limb(hip[0], hip[1], 12, 12, legA[0], legA[1]),
+           limb(hip[0], hip[1], 12, 12, legB[0], legB[1])],
+    arms: [arm(sh[0], sh[1], armA[0], armA[1]),
+           arm(sh[0], sh[1], armB[0], armB[1])],
+  };
+}
+
+function buildSpriteSheet() {
+  const cols = 8, rows = Math.ceil(SPRITE_FRAMES.length / cols);
+  const sheet = document.createElement("canvas");
+  sheet.width = cols * SPRITE_CELL * SPRITE_SS;
+  sheet.height = rows * SPRITE_CELL * SPRITE_SS;
+  const g = sheet.getContext("2d");
+  g.lineCap = "round"; g.lineJoin = "round";
+  SPRITE_FRAMES.forEach((name, idx) => {
+    // コマごとに決定的なジッタ（同じコマは毎回同じ線＝ボイリングはコマ差で生まれる）
+    let seed = 1234567 + idx * 99991;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const jit = (p, amt) => [p[0] + (rnd() * 2 - 1) * amt, p[1] + (rnd() * 2 - 1) * amt];
+    const pose = spritePose(name);
+    const ox = (idx % cols) * SPRITE_CELL + SPRITE_ANCHOR_X;
+    const oy = Math.floor(idx / cols) * SPRITE_CELL + SPRITE_ANCHOR_Y;
+    const P = p => [(ox + p[0]) * SPRITE_SS, (oy + p[1]) * SPRITE_SS];
+    // 線分は中点をずらした2分割で手描きのうねりを付ける
+    const segments = [];
+    const seg = (a, b) => {
+      const mid = jit([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], 0.7);
+      segments.push([jit(a, 0.55), mid], [mid, jit(b, 0.55)]);
+    };
+    seg(pose.hip, pose.sh);
+    for (const [knee, foot] of pose.legs) { seg(pose.hip, knee); seg(knee, foot); }
+    for (const [elbow, hand] of pose.arms) { seg(pose.sh, elbow); seg(elbow, hand); }
+    const headC = jit(pose.head, 0.5), headR = pose.headR + (rnd() * 2 - 1) * 0.4;
+    // 白縁取り→黒線の順に重ねる（景色の上でも読める細い黒線）
+    for (const [style, width] of [["rgba(255,255,255,0.92)", 3.4], ["#111111", 1.7]]) {
+      g.strokeStyle = style; g.lineWidth = width * SPRITE_SS;
+      g.beginPath();
+      for (const [a, b] of segments) {
+        const [ax, ay] = P(a), [bx, by] = P(b);
+        g.moveTo(ax, ay); g.lineTo(bx, by);
+      }
+      g.stroke();
+      g.beginPath();
+      const [hx, hy] = P(headC);
+      g.arc(hx, hy, headR * SPRITE_SS, 0, Math.PI * 2);
+      g.stroke();
+    }
+  });
+  return sheet;
+}
+
+// 状態→コマ対応。走行コマは距離連動の phase から離散的に進める
+// （phase 1.73rad ≒ 38px進むごとに1コマ。巡航760px/sで約20コマ/秒）
+function pickSpriteFrame(p, v, nowMs) {
+  if (p.flipT < 1) return SPRITE_FRAMES.indexOf("tuck");
+  if (!p.grounded) {
+    if (p.vy < 0) return SPRITE_FRAMES.indexOf(p.vy < -450 ? "rise0" : "rise1");
+    return SPRITE_FRAMES.indexOf(p.vy > 450 ? "fall1" : "fall0");
+  }
+  if (p.squash > 0.35) return SPRITE_FRAMES.indexOf("land");
+  if (v < CFG.deadZone) return SPRITE_FRAMES.indexOf(Math.floor(nowMs / 600) % 2 ? "idle1" : "idle0");
+  return Math.floor(p.phase / 1.73) % 8;   // run0..run7
+}
+
 /* ---------- 4. Player（物理・入力・棒人間） ---------- */
 class Player {
   constructor() { this.reset(); }
@@ -772,67 +902,19 @@ class Player {
     return Math.PI * 2 * (t * t * (3 - 2 * t));   // smoothstepで緩急をつける
   }
   draw(v) {
-    const x = this.x, S = CFG.playerScale;   // 全長約44pxへ小型化（v0.4）
-    const squashY = 1 - 0.24 * this.squash, squashX = 1 + 0.18 * this.squash;
-    const lean = this.grounded ? clamp(v / CFG.maxSpeed, 0, 1) * 0.34 : 0.16;
-    const hipY = this.feetY - 36 * S * squashY;
-    const hipX = x;
-    const shX = hipX + Math.sin(lean) * 30 * S * squashX;
-    const shY = hipY - Math.cos(lean) * 30 * S * squashY;
-    const headX = shX + Math.sin(lean) * 13 * S, headY = shY - Math.cos(lean) * 13 * S;
-
-    // 手足の関節角
-    let legA, legB, armA, armB;  // [付け根角, 膝/肘の曲げ] 前後2本ずつ
-    if (this.grounded) {
-      const s = Math.sin(this.phase), c = Math.cos(this.phase);
-      legA = [s * 0.95, Math.max(0, -c) * 1.15];
-      legB = [-s * 0.95, Math.max(0, c) * 1.15];
-      armA = [-s * 0.85 - 0.2, 0.9 + Math.max(0, s) * 0.5];
-      armB = [s * 0.85 - 0.2, 0.9 + Math.max(0, -s) * 0.5];
-    } else if (this.flipT < 1) {   // 前転中: 体を丸める（抱え込み）
-      legA = [1.15, 1.9]; legB = [0.85, 2.1];
-      armA = [0.9, 2.0]; armB = [1.25, 1.7];
-    } else if (this.vy < 0) {   // 上昇中: 手足を伸ばす
-      legA = [0.75, 0.55]; legB = [-0.65, 0.25];
-      armA = [-2.45, 0.35]; armB = [0.9, 0.7];
-    } else {                    // 落下中: 手を広げてバランス
-      legA = [0.5, 0.8]; legB = [-0.4, 0.5];
-      armA = [-1.9, 0.3]; armB = [1.55, 0.3];
-    }
-    const limb = (ox, oy, len1, len2, ang, bend, bendDir) => {
-      const kx = ox + Math.sin(ang) * len1, ky = oy + Math.cos(ang) * len1;
-      const a2 = ang - bend * bendDir;
-      return [kx, ky, kx + Math.sin(a2) * len2, ky + Math.cos(a2) * len2];
-    };
-    const legs = [limb(hipX, hipY, 19 * S, 19 * S, legA[0] + lean * 0.4, legA[1], 1),
-                  limb(hipX, hipY, 19 * S, 19 * S, legB[0] + lean * 0.4, legB[1], 1)];
-    const arms = [limb(shX, shY, 15 * S, 14 * S, armA[0] + lean * 0.5, armA[1], -1),
-                  limb(shX, shY, 15 * S, 14 * S, armB[0] + lean * 0.5, armB[1], -1)];
-
-    const strokeFigure = (dx, dy, style, width) => {
-      ctx.strokeStyle = style; ctx.lineWidth = width;
-      ctx.lineCap = "round"; ctx.lineJoin = "round";
-      ctx.beginPath();
-      ctx.moveTo(hipX + dx, hipY + dy); ctx.lineTo(shX + dx, shY + dy);  // 胴
-      for (const [kx, ky, fx, fy] of legs) {
-        ctx.moveTo(hipX + dx, hipY + dy); ctx.lineTo(kx + dx, ky + dy); ctx.lineTo(fx + dx, fy + dy);
-      }
-      for (const [ex, ey, hx, hy] of arms) {
-        ctx.moveTo(shX + dx, shY + dy); ctx.lineTo(ex + dx, ey + dy); ctx.lineTo(hx + dx, hy + dy);
-      }
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(headX + dx, headY + dy, 9.5 * S, 0, Math.PI * 2);
-      ctx.stroke();
-    };
-    // 前転は体の中心を軸に回す
+    if (!spriteSheet) spriteSheet = buildSpriteSheet();
+    const idx = pickSpriteFrame(this, v, performance.now());
+    const sx = (idx % 8) * SPRITE_CELL * SPRITE_SS;
+    const sy = Math.floor(idx / 8) * SPRITE_CELL * SPRITE_SS;
+    const dx = this.x - SPRITE_ANCHOR_X, dy = this.feetY - SPRITE_ANCHOR_Y;
+    // 前転は体の中心を軸に回す（v0.4の回転機構。左向きは描画ミラーで反転）
     ctx.save();
     if (this.flipT < 1) {
-      const cx = x, cy = this.feetY - 44 * S;
+      const cx = this.x, cy = this.feetY - 22;
       ctx.translate(cx, cy); ctx.rotate(this.flipAngle); ctx.translate(-cx, -cy);
     }
-    strokeFigure(1.5, 1.5, "rgba(10,15,30,0.45)", 3.4);  // 薄い影
-    strokeFigure(0, 0, "#ffffff", 2.6);                    // 白線
+    ctx.drawImage(spriteSheet, sx, sy, SPRITE_CELL * SPRITE_SS, SPRITE_CELL * SPRITE_SS,
+                  dx, dy, SPRITE_CELL, SPRITE_CELL);
     ctx.restore();
   }
 }
