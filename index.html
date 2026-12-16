@@ -843,11 +843,13 @@ class Player {
       if (this.grounded || this.coyote > 0) {
         this.vy = -CFG.jumpVel; this.grounded = false;
         this.jumpsUsed = 1; this.buffer = 0; this.coyote = 0; this.holdTime = 0;
+        dust.spawn(this.x, this.feetY, "jump");
         sfx.jump(false);
       } else if (this.jumpsUsed < 2) {
         this.vy = -CFG.doubleJumpVel; this.jumpsUsed = 2;
         this.buffer = 0; this.holdTime = 0;
         this.flipT = 0;   // 2段目は前転（v0.4）
+        dust.spawn(this.x, this.feetY, "double");
         sfx.jump(true);
       }
     }
@@ -875,6 +877,7 @@ class Player {
           this.feetY = gy; this.vy = 0; this.grounded = true;
           this.jumpsUsed = 0; this.squash = 1;
           this.flipT = 1;   // 着地で前転をリセット（回転途中でも姿勢を戻す）
+          dust.spawn(this.x, this.feetY, "land");
           sfx.land();
         }
       }
@@ -883,6 +886,11 @@ class Player {
     if (this.flipT < 1) this.flipT = Math.min(1, this.flipT + dt / CFG.flipTime);
     // 走行位相は距離連動。小さな歩幅で高速回転させて疾走感を出す（v0.4）
     this.phase += (Math.max(v, 55) * dt) / CFG.phaseDiv;
+    // 走行中の足元粉塵: 距離連動で少量だけ（速度が上がるほど頻度が上がる v0.6）
+    if (this.grounded && v > 200) {
+      this.dustAcc = (this.dustAcc || 0) + v * dt;
+      if (this.dustAcc >= 55) { this.dustAcc = 0; dust.spawn(this.x, this.feetY, "run"); }
+    }
     // 壁衝突判定
     for (const w of stage.walls) {
       const top = w.baseY - w.h;
@@ -958,11 +966,132 @@ const sfx = {
       src.start(t); src.stop(t + dur + 0.02);
     } catch (e) { /* 無音で続行 */ }
   },
-  jump(double) {
-    if (double) this.whoosh(0.22, 1600, 4200, 0.85, 1.1);   // 2段目: 強く高く
-    else this.whoosh(0.16, 1000, 2600, 0.55, 1.2);          // 1段目: ザッ
+  // 低域層1: サブ正弦波ドロップ（腹に来る重さ v0.6）
+  thump(dur, f0, f1, peak) {
+    if (this.muted || !this.ctx) return;
+    try {
+      const t = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator(); osc.type = "sine";
+      osc.frequency.setValueAtTime(f0, t);
+      osc.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(peak, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(g); g.connect(this.master);
+      osc.start(t); osc.stop(t + dur + 0.02);
+    } catch (e) { /* 無音で続行 */ }
   },
-  land() { this.whoosh(0.09, 700, 260, 0.28, 0.8); },        // 着地: 短く柔らかく
+  // 低域層2: ローパスノイズの低い唸り（v0.6）
+  rumble(dur, peak) {
+    if (this.muted || !this.ctx || !this.noiseBuf) return;
+    try {
+      const t = this.ctx.currentTime;
+      const src = this.ctx.createBufferSource(); src.buffer = this.noiseBuf;
+      const lp = this.ctx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 220;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(peak, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(lp); lp.connect(g); g.connect(this.master);
+      src.start(t); src.stop(t + dur + 0.02);
+    } catch (e) { /* 無音で続行 */ }
+  },
+  jump(double) {
+    if (double) {   // 2段目: 強く高く＋低域で重く
+      this.whoosh(0.22, 1600, 4200, 0.85, 1.1);
+      this.thump(0.22, 150, 55, 0.55); this.rumble(0.20, 0.40);
+    } else {        // 1段目: ザッ＋低域
+      this.whoosh(0.16, 1000, 2600, 0.55, 1.2);
+      this.thump(0.18, 120, 45, 0.50); this.rumble(0.16, 0.35);
+    }
+  },
+  land() {          // 着地: 一番低く重く（ドスッ）
+    this.whoosh(0.09, 700, 260, 0.28, 0.8);
+    this.thump(0.28, 95, 38, 0.85); this.rumble(0.25, 0.60);
+  },
+};
+
+/* ---------- 4.6 粉塵エフェクト（v0.6: カートゥーン煙、実行時生成） ---------- */
+// 白いもこもこ雲状パフ＋薄い灰色輪郭。拡大しながら薄れて消える離散4段階変化で
+// 手描き感を保つ。パフは世界速度で後方へ流れ、景色に貼り付く。
+const dust = {
+  puffs: [], MAX: 48, sprites: null,
+  // パフ形状を3種、円の集合で雲形に生成（スプライトシート方式に合わせる）
+  buildSprites() {
+    this.sprites = [];
+    for (let v = 0; v < 3; v++) {
+      const c = document.createElement("canvas"); c.width = c.height = 96;
+      const g = c.getContext("2d");
+      const blobs = [];
+      const n = 6 + v;
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2 + hashRand(v * 31 + i) * 0.8;
+        const r = 13 + hashRand(v * 47 + i * 3) * 12;
+        blobs.push([48 + Math.cos(a) * r * 0.95, 52 + Math.sin(a) * r * 0.55,
+                    13 + hashRand(v * 59 + i * 5) * 11]);
+      }
+      blobs.push([48, 48, 19]);
+      for (const pass of [0, 1]) {   // 0:灰色輪郭（少し大きく） 1:白い本体
+        g.fillStyle = pass ? "#ffffff" : "rgba(120,130,145,0.55)";
+        for (const [x, y, r] of blobs) {
+          g.beginPath(); g.arc(x, y, pass ? r : r + 2.2, 0, Math.PI * 2); g.fill();
+        }
+      }
+      this.sprites.push(c);
+    }
+  },
+  spawn(x, y, kind) {
+    if (!this.sprites) this.buildSprites();
+    const add = (px, py, vx, vy, size, life) => {
+      this.puffs.push({ x: px, y: py, vx, vy, size, life, age: 0,
+                        variant: (Math.random() * 3) | 0 });
+    };
+    const R = Math.random;
+    if (kind === "jump") {           // 踏み切り: 後方へ勢いよく
+      for (let i = 0; i < 7; i++)
+        add(x - R() * 10, y - R() * 4, -60 - R() * 110, -15 - R() * 55,
+            11 + R() * 8, 0.45 + R() * 0.25);
+    } else if (kind === "double") {  // 空中: 小さめの輪状
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2;
+        add(x + Math.cos(a) * 12, y - 6 + Math.sin(a) * 6,
+            Math.cos(a) * 55, Math.sin(a) * 30 - 10, 7 + R() * 4, 0.35 + R() * 0.15);
+      }
+    } else if (kind === "land") {    // 着地: 左右へ広がる（後方多め）
+      for (let i = 0; i < 9; i++)
+        add(x + (R() - 0.65) * 22, y - R() * 4, (R() - 0.72) * 190, -10 - R() * 45,
+            12 + R() * 9, 0.5 + R() * 0.3);
+    } else {                          // run: 足元に少量
+      add(x - 6 - R() * 6, y - R() * 3, -40 - R() * 50, -8 - R() * 25,
+          8 + R() * 5, 0.4 + R() * 0.2);
+    }
+    if (this.puffs.length > this.MAX)
+      this.puffs.splice(0, this.puffs.length - this.MAX);   // 上限: 古いものから消す
+  },
+  update(dt, v) {
+    for (const p of this.puffs) {
+      p.age += dt;
+      p.x += (p.vx - v) * dt;        // 世界速度で後方へ流れる
+      p.y += p.vy * dt;
+      p.vx *= Math.max(0, 1 - dt * 2.2);   // 勢いは減衰
+      p.vy -= 26 * dt;               // 少し上昇して拡散
+    }
+    this.puffs = this.puffs.filter(p => p.age < p.life);
+  },
+  draw() {
+    if (!this.puffs.length) return;
+    if (!this.sprites) this.buildSprites();
+    const alphas = [0.85, 0.62, 0.38, 0.16];   // 離散4段階（コマ送り感）
+    for (const p of this.puffs) {
+      const stage = Math.min(3, Math.floor(p.age / p.life * 4));
+      const s = p.size * (1 + stage * 0.5) * 2;
+      ctx.globalAlpha = alphas[stage];
+      ctx.drawImage(this.sprites[p.variant], p.x - s / 2, p.y - s / 2, s, s);
+    }
+    ctx.globalAlpha = 1;
+  },
+  clear() { this.puffs.length = 0; },
 };
 
 /* ---------- 5. Renderer ---------- */
@@ -1218,6 +1347,7 @@ function flipDir(newDir) {
   player.feetY = stage.rebuildForFlip(player.feetY);
   player.vy = 0; player.grounded = true; player.jumpsUsed = 0; player.dead = false;
   player.flipT = 1;
+  dust.clear();   // 反転時は粉塵も作り直す（座標系が切り替わるため）
 }
 // カメラ自動判定: 逆向きの流れが120px/s超で0.5秒持続したら反転。
 // 停車・低速・ノイズでは直前のdirを保持する
@@ -1303,6 +1433,7 @@ function frame(now) {
     } else {
       stage.update(dt, game.v, game.contour, detector.tracks);
     }
+    dust.update(dt, game.v);
     renderer.advance(dt, game.v);
   }
 
@@ -1319,6 +1450,7 @@ function frame(now) {
     ctx.drawImage(renderer.scenery, 0, 0, W, H);
   if (game.state !== "title") {
     renderer.drawStage(stage, game.contour);
+    dust.draw();          // 粉塵は足場の上・棒人間の後ろ（内部座標、ミラーで自動反転）
     player.draw(game.v);
   }
   ctx.restore();
