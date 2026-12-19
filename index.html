@@ -6,78 +6,96 @@
 <title>車窓ランナー｜車窓の速度で走る棒人間</title>
 <meta name="description" content="移動中の車窓から見える風景の流れる速度と連動して、線画の棒人間が屋根や電線の輪郭を飛び越えて走る、子供の頃の空想を再現した2Dアクション。カメラ映像は端末内でのみ処理されます。">
 <style>
+  /* v0.7 UI: 紙のオフホワイト＋墨黒＋朱色1色。グラデーション・過剰な影・絵文字を使わない。
+     枠線は手描き風の不均一な角丸、余白は8px倍数、タッチ対象44px以上 */
+  :root {
+    --paper: #f7f3e8; --paper-dim: #efe8d8; --ink: #1c1a17; --ink-soft: #57534a;
+    --vermilion: #c93a2a; --gold: #d9a521;
+    --hand-radius: 255px 16px 225px 16px / 16px 225px 16px 255px;
+    --hand-radius-s: 125px 10px 115px 10px / 10px 115px 10px 125px;
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
-  html, body { width: 100%; height: 100%; overflow: hidden; background: #0b1020;
-    font-family: system-ui, -apple-system, "Hiragino Kaku Gothic ProN", sans-serif; color: #f8fafc;
-    touch-action: none; overscroll-behavior: none; user-select: none; -webkit-user-select: none; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: var(--paper);
+    font-family: "Hiragino Maru Gothic ProN", "Yu Gothic UI", "Hiragino Kaku Gothic ProN",
+      system-ui, -apple-system, sans-serif;
+    color: var(--ink); touch-action: none; overscroll-behavior: none;
+    user-select: none; -webkit-user-select: none; }
   #camVideo { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 0; display: none; background: #000; }
   #gameCanvas { position: fixed; inset: 0; z-index: 1; display: block; touch-action: none; }
+  button { font: inherit; cursor: pointer; font-weight: 700; color: var(--ink);
+    background: var(--paper); border: 2px solid var(--ink); border-radius: var(--hand-radius-s);
+    box-shadow: 3px 3px 0 var(--ink); min-height: 44px; }
+  button:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--ink); }
+  button:focus-visible, input:focus-visible, summary:focus-visible {
+    outline: 3px solid var(--vermilion); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { button:active { transform: none; } }
 
-  /* ---------- 起動画面 ---------- */
-  #titleScreen { position: fixed; inset: 0; z-index: 10; display: flex; align-items: center; justify-content: center;
-    padding: 16px; background: linear-gradient(180deg, #7dd3fc 0%, #bae6fd 42%, #fef3c7 78%, #334155 78.2%, #1e293b 100%); }
-  .titleCard { width: min(560px, 100%); max-height: 96vh; overflow-y: auto; background: rgba(15,23,42,.82);
-    border: 1px solid rgba(255,255,255,.18); border-radius: 20px; padding: 24px 22px; text-align: center;
-    box-shadow: 0 20px 50px rgba(0,0,0,.45); backdrop-filter: blur(8px); }
-  .titleCard h1 { font-size: clamp(1.9rem, 7vw, 2.7rem); letter-spacing: .06em; margin-bottom: 6px; }
-  .titleCard .sub { color: #bae6fd; font-size: .92rem; line-height: 1.7; margin-bottom: 14px; }
-  .howto { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-bottom: 14px; }
-  .howto span { background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.16);
-    border-radius: 999px; padding: 6px 12px; font-size: .85rem; }
-  .notice { text-align: left; font-size: .82rem; line-height: 1.75; color: #e2e8f0;
-    background: rgba(255,255,255,.06); border-radius: 12px; padding: 10px 14px; margin-bottom: 16px; }
-  .notice b { color: #fca5a5; }
-  .btnRow { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
-  button { font: inherit; cursor: pointer; border: none; border-radius: 14px; font-weight: 700; }
-  .bigBtn { padding: 15px 26px; font-size: 1.05rem; color: #fff; min-width: 168px;
-    box-shadow: 0 8px 22px rgba(0,0,0,.35); transition: transform .08s ease; }
-  .bigBtn:active { transform: scale(.97); }
-  #demoBtn { background: linear-gradient(135deg, #0ea5e9, #2563eb); }
-  #cameraBtn { background: linear-gradient(135deg, #f59e0b, #ea580c); }
-  #titleMsg { min-height: 1.4em; margin-top: 12px; font-size: .88rem; color: #fca5a5; line-height: 1.6; }
-  .portraitHint { display: none; margin-top: 8px; font-size: .8rem; color: #cbd5e1; }
+  /* ---------- 起動画面（1画面1目的: 遊び始めること） ---------- */
+  #titleScreen { position: fixed; inset: 0; z-index: 10; display: flex; align-items: center;
+    justify-content: center; padding: 16px; background: var(--paper); }
+  .titleCard { width: min(520px, 100%); max-height: 96vh; overflow-y: auto; text-align: center;
+    padding: 24px; }
+  .titleCard h1 { font-size: clamp(2rem, 8vw, 3rem); letter-spacing: .08em; margin-bottom: 8px; }
+  .titleCard h1 .accent { color: var(--vermilion); }
+  .titleCard .sub { color: var(--ink-soft); font-size: .95rem; line-height: 1.7; margin-bottom: 16px; }
+  .howto { font-size: .9rem; line-height: 1.7; margin-bottom: 16px; }
+  .howto b { color: var(--vermilion); }
+  .btnRow { display: flex; gap: 16px; justify-content: center; flex-wrap: wrap; }
+  .bigBtn { padding: 16px 24px; font-size: 1.05rem; min-width: 168px; min-height: 56px; }
+  #demoBtn, #retryBtn { background: var(--vermilion); color: #fff; }
+  #titleMsg { min-height: 1.4em; margin-top: 16px; font-size: .9rem; color: var(--vermilion); line-height: 1.6; }
+  .warn { margin-top: 16px; font-size: .85rem; line-height: 1.7; }
+  .warn b { color: var(--vermilion); }
+  .fold { margin-top: 16px; text-align: left; font-size: .85rem; line-height: 1.7; color: var(--ink-soft); }
+  .fold summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
+    justify-content: center; color: var(--ink); font-weight: 700; }
+  .fold .foldBody { border: 2px solid var(--ink); border-radius: var(--hand-radius);
+    background: var(--paper-dim); padding: 16px; }
+  .portraitHint { display: none; margin-top: 8px; font-size: .8rem; color: var(--ink-soft); }
   @media (orientation: portrait) { .portraitHint { display: block; } }
 
-  /* ---------- HUD ---------- */
+  /* ---------- HUD（高さ48px以下、数字はtabular-numsで跳ねない） ---------- */
   #hud { position: fixed; inset: 0 0 auto 0; z-index: 5; display: none; align-items: flex-start;
-    justify-content: space-between; gap: 8px; padding: calc(10px + env(safe-area-inset-top)) 12px 0;
-    pointer-events: none; }
-  .hudBox { background: rgba(10,15,30,.55); border: 1px solid rgba(255,255,255,.16); border-radius: 12px;
-    padding: 7px 12px; font-size: .9rem; line-height: 1.5; backdrop-filter: blur(4px); }
-  #distLabel { font-size: 1.25rem; font-weight: 800; }
-  #modeLabel { color: #93c5fd; font-size: .78rem; }
-  #speedBarWrap { width: 96px; height: 7px; background: rgba(255,255,255,.18); border-radius: 99px; overflow: hidden; margin-top: 4px; }
-  #speedBar { height: 100%; width: 100%; background: linear-gradient(90deg, #38bdf8, #facc15, #f87171);
-    transform-origin: left center; transform: scaleX(0); }
+    justify-content: space-between; gap: 8px;
+    padding: calc(4px + env(safe-area-inset-top)) 8px 0; pointer-events: none;
+    font-variant-numeric: tabular-nums; }
+  .hudBox { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 8px;
+    background: rgba(247,243,232,.92); border: 2px solid var(--ink);
+    border-radius: var(--hand-radius-s); font-size: .9rem; white-space: nowrap; }
+  #distLabel { font-size: 1.2rem; font-weight: 800; }
+  .coinMark { color: var(--gold); font-size: 1rem; }
+  #coinLabel { font-weight: 800; }
+  #speedLabel { color: var(--ink-soft); font-size: .8rem; }
   .hudBtns { display: flex; gap: 8px; pointer-events: auto; }
-  .smallBtn { padding: 9px 14px; font-size: .88rem; color: #fff; background: rgba(30,41,59,.8);
-    border: 1px solid rgba(255,255,255,.25); border-radius: 12px; }
-  .smallBtn:active { transform: scale(.96); }
-  #portraitBar { position: fixed; top: calc(64px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
-    z-index: 5; display: none; background: rgba(10,15,30,.55); border-radius: 999px; padding: 4px 14px;
-    font-size: .78rem; color: #e2e8f0; pointer-events: none; white-space: nowrap; }
-  @media (orientation: portrait) { body.playing #portraitBar { display: block; } }
+  .smallBtn { padding: 8px; font-size: .88rem; min-height: 44px; min-width: 56px; }
+  #portraitBar { position: fixed; top: calc(56px + env(safe-area-inset-top)); left: 50%;
+    transform: translateX(-50%); z-index: 5; display: none; background: rgba(247,243,232,.92);
+    border: 2px solid var(--ink); border-radius: var(--hand-radius-s); padding: 4px 16px;
+    font-size: .8rem; pointer-events: none; white-space: nowrap; }
+  @media (orientation: portrait) { body.playing #portraitBar { display: block; }
+    #speedLabel { display: none; } }  /* 縦画面はHUDをさらに絞る */
 
-  /* ---------- モード別コントロール ---------- */
-  .ctrlPanel { position: fixed; left: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 5;
-    display: none; align-items: center; gap: 12px; background: rgba(10,15,30,.6);
-    border: 1px solid rgba(255,255,255,.16); border-radius: 14px; padding: 10px 14px;
-    font-size: .85rem; backdrop-filter: blur(4px); }
-  .ctrlPanel label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
-  #speedSlider { width: min(180px, 38vw); accent-color: #38bdf8; }
-  input[type="checkbox"] { width: 18px; height: 18px; accent-color: #38bdf8; }
+  /* ---------- 設定（折りたたみ格納。使う時だけ開く） ---------- */
+  .ctrlPanel { position: fixed; left: 8px; bottom: calc(8px + env(safe-area-inset-bottom)); z-index: 5;
+    display: none; align-items: center; flex-wrap: wrap; gap: 8px 16px;
+    max-width: calc(100vw - 16px); background: rgba(247,243,232,.95);
+    border: 2px solid var(--ink); border-radius: var(--hand-radius);
+    padding: 16px; font-size: .9rem; }
+  .ctrlPanel.open { display: flex; }
+  .ctrlPanel label { display: flex; align-items: center; gap: 8px; cursor: pointer; min-height: 44px; }
+  #speedSlider { width: min(180px, 38vw); accent-color: var(--vermilion); min-height: 44px; }
+  input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--vermilion); }
 
   /* ---------- ゲームオーバー ---------- */
-  #gameOver { position: fixed; inset: 0; z-index: 8; display: none; align-items: center; justify-content: center;
-    background: rgba(5,8,18,.45); padding: 16px; }
-  .overCard { background: rgba(15,23,42,.88); border: 1px solid rgba(255,255,255,.2); border-radius: 20px;
-    padding: 26px 30px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,.5); }
-  .overCard h2 { font-size: 1.7rem; margin-bottom: 8px; }
-  #overDist { font-size: 1.15rem; margin-bottom: 4px; }
-  #overBest { color: #93c5fd; font-size: .9rem; margin-bottom: 18px; }
-  #retryBtn { background: linear-gradient(135deg, #0ea5e9, #2563eb); }
-  #overTitleBtn { background: rgba(255,255,255,.14); }
-  .overHint { margin-top: 12px; font-size: .8rem; color: #cbd5e1; }
+  #gameOver { position: fixed; inset: 0; z-index: 8; display: none; align-items: center;
+    justify-content: center; background: rgba(28,26,23,.35); padding: 16px; }
+  .overCard { background: var(--paper); border: 2px solid var(--ink);
+    border-radius: var(--hand-radius); box-shadow: 4px 4px 0 var(--ink);
+    padding: 24px; text-align: center; font-variant-numeric: tabular-nums; }
+  .overCard h2 { font-size: 1.6rem; margin-bottom: 16px; }
+  #overDist, #overCoins { font-size: 1.1rem; line-height: 1.7; }
+  #overBest { color: var(--ink-soft); font-size: .9rem; margin: 8px 0 24px; line-height: 1.7; }
+  .overHint { margin-top: 16px; font-size: .8rem; color: var(--ink-soft); }
 </style>
 </head>
 <body>
@@ -87,39 +105,44 @@
 <!-- 起動画面 -->
 <div id="titleScreen">
   <div class="titleCard">
-    <h1>🚃 車窓ランナー</h1>
-    <p class="sub">移動中の車窓から見える風景の流れる速度と連動して、<br>
-      線画の棒人間が建物の屋根や電線の輪郭を飛び越えて走る、子供の頃の空想ゲーム。</p>
-    <div class="howto">
-      <span>👆 タップ＝ジャンプ</span><span>⏱ 長押し＝高く跳ぶ</span><span>🪽 空中タップ＝2段ジャンプ</span><span>🏠 景色の屋根・ガードレールの線が足場になるよ</span>
-    </div>
-    <div class="notice">
-      🔒 カメラ映像はあなたの端末の中だけで処理され、外部に送信・保存されることはありません。<br>
-      💡 反射が強い時は、カメラをガラスに近づけてみてね。<br>
-      <b>⚠ 運転中・歩行中は遊ばないでください。</b>乗客として座った状態で、周囲に配慮して遊んでください。
-    </div>
+    <h1>車窓<span class="accent">ランナー</span></h1>
+    <p class="sub">車窓の景色が流れる速さで、棒人間が屋根や電線の上を走る。<br>
+      子供の頃の空想を、そのまま遊べるようにしたゲーム。</p>
+    <p class="howto">タップでジャンプ、長押しで高く、空中タップで<b>2段ジャンプ</b>。<br>
+      景色の屋根やガードレールの線が足場になるよ。コインも集めてね。</p>
     <div class="btnRow">
-      <button id="demoBtn" class="bigBtn">▶ デモで遊ぶ</button>
-      <button id="cameraBtn" class="bigBtn">📷 カメラで遊ぶ</button>
+      <button id="demoBtn" class="bigBtn">デモで遊ぶ</button>
+      <button id="cameraBtn" class="bigBtn">カメラで遊ぶ</button>
     </div>
     <p id="titleMsg"></p>
-    <p class="portraitHint">📱 横画面がおすすめだよ（縦でも遊べるよ）</p>
+    <p class="warn"><b>運転中・歩行中は遊ばないでください。</b><br>
+      乗客として座った状態で、周囲に配慮して遊んでください。</p>
+    <details class="fold">
+      <summary>くわしい説明</summary>
+      <div class="foldBody">
+        カメラ映像はあなたの端末の中だけで処理され、外部に送信・保存されることはありません。<br>
+        反射が強い時は、カメラをガラスに近づけてみてね。右の窓でも左の窓でも、進行方向を向いて走るよ。
+      </div>
+    </details>
+    <p class="portraitHint">横画面がおすすめだよ（縦でも遊べるよ）</p>
   </div>
 </div>
 
 <!-- HUD -->
 <div id="hud">
   <div class="hudBox">
-    <div><span id="distLabel">0</span> m　<span id="dirLabel">▶</span> <span id="modeLabel">デモ</span></div>
-    <div id="speedBarWrap"><div id="speedBar"></div></div>
-    <div id="speedLabel" style="font-size:.78rem;color:#cbd5e1;">0 km/h</div>
+    <span><span id="distLabel">0</span> m</span>
+    <span><span class="coinMark">●</span> <span id="coinLabel">0</span></span>
+    <span id="dirLabel">▶</span>
+    <span id="speedLabel">0 km/h</span>
   </div>
   <div class="hudBtns">
-    <button id="hudRetryBtn" class="smallBtn">↻ リトライ</button>
-    <button id="hudTitleBtn" class="smallBtn">タイトルへ</button>
+    <button id="settingsBtn" class="smallBtn">設定</button>
+    <button id="hudRetryBtn" class="smallBtn">再走</button>
+    <button id="hudTitleBtn" class="smallBtn">戻る</button>
   </div>
 </div>
-<div id="portraitBar">📱 横画面がおすすめ</div>
+<div id="portraitBar">横画面がおすすめ</div>
 
 <!-- デモ用コントロール -->
 <div id="demoPanel" class="ctrlPanel">
@@ -127,13 +150,13 @@
   <label><input id="autoToggle" type="checkbox"> 自動加減速（疑似ダイヤ）</label>
   <label><input id="contourDemoToggle" type="checkbox" checked> 実景足場</label>
   <label><input id="dirToggle" type="checkbox"> 左向き（左窓）</label>
-  <label><input id="soundDemoToggle" type="checkbox" checked> 🔊音</label>
+  <label><input id="soundDemoToggle" type="checkbox" checked> 音</label>
 </div>
 <!-- カメラ用コントロール -->
 <div id="cameraPanel" class="ctrlPanel">
   <label><input id="monoToggle" type="checkbox"> モノクロ表示</label>
   <label><input id="contourCamToggle" type="checkbox" checked> 実景足場</label>
-  <label><input id="soundCamToggle" type="checkbox" checked> 🔊音</label>
+  <label><input id="soundCamToggle" type="checkbox" checked> 音</label>
 </div>
 
 <!-- ゲームオーバー -->
@@ -141,9 +164,10 @@
   <div class="overCard">
     <h2>ゲームオーバー</h2>
     <p id="overDist">走行距離 0 m</p>
+    <p id="overCoins">コイン 0 枚</p>
     <p id="overBest"></p>
     <div class="btnRow">
-      <button id="retryBtn" class="bigBtn">↻ もう一度走る</button>
+      <button id="retryBtn" class="bigBtn">もう一度走る</button>
       <button id="overTitleBtn" class="bigBtn">タイトルへ</button>
     </div>
     <p class="overHint">画面タップでもリトライできるよ</p>
@@ -153,8 +177,10 @@
 <script>
 "use strict";
 /* ============================================================
-   車窓ランナー v0.4（単一ファイル / 外部ライブラリなし）
-   設計書: docs/design.md / docs/v02-contour-platforms.md / docs/v03-bidirectional.md / docs/v04-reflection-small-flip-sound.md
+   車窓ランナー v0.7（単一ファイル / 外部ライブラリなし）
+   設計書: docs/design.md / docs/v02-contour-platforms.md / docs/v03-bidirectional.md /
+           docs/v04-reflection-small-flip-sound.md / docs/v05-flipnote-spritesheet.md /
+           docs/v06-dust-heavy-sound.md / docs/v07-gravity-coins-ui.md
    左右両方向は座標ミラー方式: 内部世界は常に右向きで、左向き時は描画と
    カメラ解析入力（グレースケール）を左右反転する。足場生成・輪郭採用・
    棒人間の向きは内部ロジックのまま両方向で働く。
@@ -171,8 +197,8 @@
 
 /* ---------- 0. Config / Utils ---------- */
 const CFG = {
-  gravity: 2600,          // px/s^2
-  jumpVel: 720,           // px/s（到達高≒100px。2026-12-14実機感想で980から縮小）
+  gravity: 1560,          // px/s^2（v0.7: 難易度緩和で2600の0.6倍。ふわりと跳ぶ）
+  jumpVel: 720,           // px/s（到達高≒166px。初速は維持し重力だけ下げた）
   doubleJumpVel: 680,     // px/s（空中タップで2段目）
   holdGravityRate: 0.55,  // 長押し中の重力倍率
   holdMaxTime: 0.22,      // 長押し効果の上限 [s]
@@ -186,7 +212,7 @@ const CFG = {
   screenMeters: 20,       // 画面幅 ≒ 20m
   playerScale: 0.5,       // 棒人間の寸法スケール（全長約44px。景色は20-30m先 v0.4）
   phaseDiv: 22,           // 足の位相速度の除数（小さいほど高速回転＝疾走感 v0.4）
-  flipTime: 0.45,         // 2段ジャンプ前転の所要時間 [s]（v0.4）
+  flipTime: 0.55,         // 2段ジャンプ前転の所要時間 [s]（v0.7: 滞空延長に合わせて0.45→0.55）
   // 実景足場（v0.2）: 検出・採用の調整値
   contour: {
     bgAlpha: 0.025,       // 背景EMA係数（静止した反射を吸収する速さ v0.4）
@@ -200,6 +226,13 @@ const CFG = {
     rowMaxRate: 0.85,     // 同（地面・線路の線を除外）
     upRate: 0.8,          // 上り到達帯 = ジャンプ到達高 × この率
     maxDown: 240,         // 下り到達帯 [画面px]
+  },
+  // コインラン（v0.7）: 到達可能な位置だけに置く
+  coin: {
+    r: 10,                // コイン半径 [px]
+    magnetR: 56,          // 吸着が働く距離 [px]
+    collectR: 26,         // 取得判定の距離 [px]
+    comboWindow: 1.2,     // 連続取得で音程が上がる猶予 [s]
   },
 };
 const clamp = (v, lo, hi) => v < lo ? lo : (v > hi ? hi : v);
@@ -231,6 +264,7 @@ function resize() {
     player.feetY *= H / oldH;
     for (const p of stage.platforms) p.y = clamp(p.y * H / oldH, H * 0.3, H * 0.9);
     for (const w of stage.walls) { w.baseY *= H / oldH; }
+    for (const c of coins.list) c.y *= H / oldH;
   }
 }
 window.addEventListener("resize", resize);
@@ -564,6 +598,8 @@ class StageGenerator {
   reset() {
     this.platforms = [{ x: -60, y: H * 0.72, len: W * 0.95 + 120, kind: "proc" }];
     this.walls = [];
+    coins.reset();
+    coins.spawnLine(this.platforms[0]);   // 最初の屋根にも直線列（走るだけで取れる）
   }
   // 足場チェーンの最右端（カバー範囲の終端と、その足場）
   coverage() {
@@ -577,7 +613,7 @@ class StageGenerator {
     const last = this.coverage().plat;
     const gapTime = fill ? rand(0.12, 0.30) : rand(CFG.gapTimeMin, CFG.gapTimeMax);
     const gap = Math.max(40, v * gapTime);
-    const jumpHeight = CFG.jumpVel * CFG.jumpVel / (2 * CFG.gravity);  // ≒100px
+    const jumpHeight = CFG.jumpVel * CFG.jumpVel / (2 * CFG.gravity);  // ≒166px（v0.7重力0.6倍）
     const maxUp = jumpHeight * 0.6;                                     // 上りは到達高の60%まで
     const minY = H * 0.42, maxY = H * 0.84;
     let y = last.y + rand(-maxUp, 150);
@@ -588,17 +624,18 @@ class StageGenerator {
     this.platforms.push(plat);
     // 壁（垂直障害物）: 手続き足場上に時々。着地直後に当たらない位置・越えられる高さ
     if (len > 320 && this.wallGrace <= 0 && Math.random() < 0.38) {
-      const h = rand(46, 92);   // 単ジャンプ到達高（≒100px）で越えられる
+      const h = rand(46, 92);   // 単ジャンプ到達高（≒166px）で余裕を持って越えられる（v0.7）
       const offset = rand(170, len - 70);
       this.walls.push({ x: plat.x + offset, baseY: plat.y, h, w: 10 });
     }
+    coins.spawnFor(plat, last);
   }
   // 実景線分トラックから、現在の足場チェーンから到達可能なものを1つ採用する（v0.2）
   // 採用できたら true。y座標と長さは景色の線そのまま、世界と同じ速度で流れる
   tryAdoptScene(tracks, v) {
     const { end, plat: last } = this.coverage();
     if (!last) return false;
-    const jumpHeight = CFG.jumpVel * CFG.jumpVel / (2 * CFG.gravity);  // ≒100px
+    const jumpHeight = CFG.jumpVel * CFG.jumpVel / (2 * CFG.gravity);  // ≒166px（v0.7重力0.6倍）
     const maxUp = jumpHeight * CFG.contour.upRate;
     const playerX = W * CFG.playerXRate;
     const predShift = -(v / 30) * (192 / Math.max(1, W));   // 解析1フレームの予測移動量
@@ -620,11 +657,14 @@ class StageGenerator {
     }
     if (!best) return false;
     best.t.adopted = true;
-    this.platforms.push({ x: best.sx, y: best.sy, len: best.slen, kind: "scene" });
+    const plat = { x: best.sx, y: best.sy, len: best.slen, kind: "scene" };
+    this.platforms.push(plat);
+    coins.spawnFor(plat, last);   // 実景の屋根上にもコイン（走る動機付け v0.7）
     return true;
   }
   // 実景足場OFF時: 前方の実景足場を取り除き、乗っている分は手続き扱いに戻す
   removeSceneAhead(playerX) {
+    coins.clearAhead(playerX + 40);
     this.platforms = this.platforms.filter(p => !(p.kind === "scene" && p.x > playerX + 40));
     for (const p of this.platforms) if (p.kind === "scene") p.kind = "proc";
   }
@@ -635,6 +675,8 @@ class StageGenerator {
     this.platforms = [{ x: -60, y, len: W * 0.95 + 120, kind: "proc" }];
     this.walls = [];
     this.wallGrace = 1.5;
+    coins.clear();
+    coins.spawnLine(this.platforms[0]);
     return y;
   }
   update(dt, v, contourOn = false, tracks = null) {
@@ -1006,6 +1048,23 @@ const sfx = {
       this.thump(0.18, 120, 45, 0.50); this.rumble(0.16, 0.35);
     }
   },
+  coin(combo) {     // コイン取得: 金属的だが短く控えめ。連続取得で音程が上がる（v0.7）
+    if (this.muted || !this.ctx) return;
+    try {
+      const t = this.ctx.currentTime;
+      const base = 1318 * Math.pow(2, Math.min(Math.max(combo - 1, 0), 12) / 12);
+      for (const [dt0, f, peak] of [[0, base, 0.16], [0.05, base * 1.5, 0.12]]) {
+        const osc = this.ctx.createOscillator(); osc.type = "triangle";
+        osc.frequency.value = f;
+        const g = this.ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t + dt0);
+        g.gain.exponentialRampToValueAtTime(peak, t + dt0 + 0.008);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dt0 + 0.14);
+        osc.connect(g); g.connect(this.master);
+        osc.start(t + dt0); osc.stop(t + dt0 + 0.16);
+      }
+    } catch (e) { /* 無音で続行 */ }
+  },
   land() {          // 着地: 一番低く重く（ドスッ）
     this.whoosh(0.09, 700, 260, 0.28, 0.8);
     this.thump(0.28, 95, 38, 0.85); this.rumble(0.25, 0.60);
@@ -1092,6 +1151,104 @@ const dust = {
     ctx.globalAlpha = 1;
   },
   clear() { this.puffs.length = 0; },
+};
+
+
+/* ---------- 4.7 コインラン（v0.7: 屋根上の直線列・隙間の弧・縦列） ---------- */
+// 到達可能な位置だけに置く。直線列は走るだけで、弧はジャンプ軌道で、
+// 縦列の上段は2段ジャンプで届く。吸着＋取得閃光＋連続取得で音程上昇。
+const coins = {
+  list: [], flashes: [], count: 0, combo: 0, comboTimer: 0, seed: 0,
+  reset() { this.list = []; this.flashes = []; this.count = 0; this.combo = 0; this.comboTimer = 0; },
+  clear() { this.list = []; this.flashes = []; this.combo = 0; this.comboTimer = 0; },
+  clearAhead(x) { this.list = this.list.filter(c => c.x <= x); },
+  add(x, y) { this.list.push({ x, y, seed: this.seed++ }); },
+  // 屋根の上の直線列（走るだけで取れる気持ちよさの基本）
+  spawnLine(plat) {
+    if (plat.len < 150) return;
+    const n = clamp(Math.floor((plat.len - 80) / 44), 2, 8);
+    const x0 = plat.x + Math.max(48, (plat.len - (n - 1) * 44) / 2);
+    for (let i = 0; i < n; i++) this.add(x0 + i * 44, plat.y - 26);
+  },
+  // 縦列（上段は2段ジャンプ枠。単ジャンプ到達高166pxでは最上段254pxに届かない）
+  spawnColumn(plat) {
+    const x = plat.x + plat.len * rand(0.35, 0.65);
+    for (const dy of [62, 110, 158, 206, 254]) this.add(x, plat.y - dy);
+  },
+  // 足場が生成・採用された時に呼ぶ。prevとの隙間には弧を架ける
+  spawnFor(plat, prev) {
+    if (prev) {
+      const prevEnd = prev.x + prev.len, gap = plat.x - prevEnd;
+      if (gap >= 130 && Math.random() < 0.55) {
+        const n = 5;
+        for (let i = 0; i < n; i++) {
+          const t = (i + 0.5) / n;
+          this.add(lerp(prevEnd + 16, plat.x - 16, t),
+                   lerp(prev.y, plat.y, t) - 26 - Math.sin(t * Math.PI) * 105);
+        }
+      }
+    }
+    const r = Math.random();   // 出現は控えめに（直線列50% / 縦列18% / なし32%）
+    if (r < 0.50) this.spawnLine(plat);
+    else if (r < 0.68 && plat.len >= 120) this.spawnColumn(plat);
+  },
+  update(dt, v, collectAllowed) {
+    if (this.comboTimer > 0) {
+      this.comboTimer -= dt;
+      if (this.comboTimer <= 0) this.combo = 0;
+    }
+    const px = player.x, py = player.feetY - 22;   // 棒人間の中心
+    for (const c of this.list) {
+      c.x -= v * dt;                               // 世界速度で流れる
+      if (!collectAllowed || c.got) continue;
+      const dx = px - c.x, dy = py - c.y;
+      const d = Math.hypot(dx, dy);
+      if (d < CFG.coin.collectR) {
+        c.got = true; this.count++; this.combo++;
+        this.comboTimer = CFG.coin.comboWindow;
+        this.flashes.push({ x: c.x, y: c.y, age: 0 });
+        sfx.coin(this.combo);
+      } else if (d < CFG.coin.magnetR) {           // 吸着: 近づくと寄る
+        const step = Math.min(d, 460 * dt);
+        c.x += dx / d * step; c.y += dy / d * step;
+      }
+    }
+    this.list = this.list.filter(c => !c.got && c.x > -60);
+    for (const f of this.flashes) { f.age += dt; f.x -= v * dt; }
+    this.flashes = this.flashes.filter(f => f.age < 0.28);
+  },
+  draw(nowMs) {
+    // 回転で楕円化するコマ送り（4段階）＋ボイリング。金色＋墨の輪郭
+    const squeeze = [1, 0.72, 0.38, 0.72];
+    for (const c of this.list) {
+      const step = Math.floor(nowMs / 110 + c.seed) % 4;
+      const jx = (hashRand(c.seed * 7 + step) - 0.5) * 1.6;
+      const jy = (hashRand(c.seed * 13 + step) - 0.5) * 1.6;
+      const rx = Math.max(2.5, CFG.coin.r * squeeze[step]);
+      ctx.beginPath();
+      ctx.ellipse(c.x + jx, c.y + jy, rx, CFG.coin.r, 0, 0, Math.PI * 2);
+      ctx.fillStyle = "#f2c230"; ctx.fill();
+      ctx.strokeStyle = "#1c1a17"; ctx.lineWidth = 2; ctx.stroke();
+      if (rx > 5) {   // 内側の線（コインの刻印）
+        ctx.beginPath();
+        ctx.ellipse(c.x + jx, c.y + jy, rx * 0.55, CFG.coin.r * 0.62, 0, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(28,26,23,0.55)"; ctx.lineWidth = 1.4; ctx.stroke();
+      }
+    }
+    // 取得閃光: 広がる輪＋十字の光
+    for (const f of this.flashes) {
+      const t = f.age / 0.28;
+      ctx.globalAlpha = 1 - t;
+      ctx.strokeStyle = "#d9a521"; ctx.lineWidth = 2.5; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.arc(f.x, f.y, 8 + t * 20, 0, Math.PI * 2); ctx.stroke();
+      const L = 10 + t * 12;
+      ctx.beginPath();
+      ctx.moveTo(f.x - L, f.y); ctx.lineTo(f.x + L, f.y);
+      ctx.moveTo(f.x, f.y - L); ctx.lineTo(f.x, f.y + L);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  },
 };
 
 /* ---------- 5. Renderer ---------- */
@@ -1252,7 +1409,7 @@ const game = {
   contour: true,         // 実景足場（v0.2、既定ON）
   dir: 1,                // 進行方向 +1右向き / -1左向き（v0.3、座標ミラー）
   flipTimer: 0,          // 逆向き流れの持続時間（反転ヒステリシス用）
-  distPx: 0, bestM: 0,
+  distPx: 0, bestM: 0, bestCoins: 0,
   wakeLock: null,
 };
 resize(); stage.reset(); player.reset();
@@ -1276,10 +1433,10 @@ function startGame(mode) {
   $("titleScreen").style.display = "none";
   $("gameOver").style.display = "none";
   $("hud").style.display = "flex";
-  $("demoPanel").style.display = mode === "demo" ? "flex" : "none";
-  $("cameraPanel").style.display = mode === "camera" ? "flex" : "none";
+  $("demoPanel").classList.remove("open");
+  $("cameraPanel").classList.remove("open");
+  // 設定は折りたたみ格納（v0.7）。ボタンはHUD行に統合し占有率を抑える
   video.style.display = mode === "camera" ? "block" : "none";
-  $("modeLabel").textContent = mode === "demo" ? "デモモード" : "カメラモード";
   requestWakeLock();
 }
 function toTitle() {
@@ -1289,16 +1446,19 @@ function toTitle() {
   $("titleScreen").style.display = "flex";
   $("gameOver").style.display = "none";
   $("hud").style.display = "none";
-  $("demoPanel").style.display = "none";
-  $("cameraPanel").style.display = "none";
+  $("demoPanel").classList.remove("open");
+  $("cameraPanel").classList.remove("open");
+
   video.style.display = "none";
 }
 function gameOver() {
   game.state = "gameover";
   const m = Math.floor(game.distPx / W * CFG.screenMeters);
   game.bestM = Math.max(game.bestM, m);
+  game.bestCoins = Math.max(game.bestCoins, coins.count);
   $("overDist").textContent = `走行距離 ${m} m`;
-  $("overBest").textContent = `自己ベスト ${game.bestM} m`;
+  $("overCoins").textContent = `コイン ${coins.count} 枚`;
+  $("overBest").textContent = `自己ベスト ${game.bestM} m ／ コイン ${game.bestCoins} 枚`;
   $("gameOver").style.display = "flex";
 }
 
@@ -1306,14 +1466,14 @@ $("demoBtn").addEventListener("click", () => { sfx.unlock(); $("titleMsg").textC
 $("cameraBtn").addEventListener("click", async () => {
   sfx.unlock();
   const msg = $("titleMsg");
-  msg.style.color = "#bae6fd"; msg.textContent = "カメラを起動中… 許可を求められたら「許可」を押してね。";
+  msg.style.color = "#57534a"; msg.textContent = "カメラを起動中… 許可を求められたら「許可」を押してね。";
   try {
     await cameraSource.start();   // 許可要求はボタン押下後（iOS Safari対策 §6）
     msg.textContent = "";
     startGame("camera");
   } catch (e) {
     cameraSource.stop();
-    msg.style.color = "#fca5a5";
+    msg.style.color = "#c93a2a";
     msg.textContent = "カメラを使えなかったよ（許可されなかったか、背面カメラが見つからないかも）。まずは［デモで遊ぶ］で試してみてね。";
   }
 });
@@ -1364,6 +1524,10 @@ $("dirToggle").addEventListener("change", e => {
   else game.dir = e.target.checked ? -1 : 1;
 });
 $("contourCamToggle").addEventListener("change", e => setContour(e.target.checked));
+$("settingsBtn").addEventListener("click", () => {
+  const panel = $(game.mode === "demo" ? "demoPanel" : "cameraPanel");
+  panel.classList.toggle("open");
+});
 $("hudRetryBtn").addEventListener("click", () => startGame(game.mode));
 $("hudTitleBtn").addEventListener("click", toTitle);
 $("retryBtn").addEventListener("click", e => { e.stopPropagation(); startGame(game.mode); });
@@ -1434,6 +1598,7 @@ function frame(now) {
       stage.update(dt, game.v, game.contour, detector.tracks);
     }
     dust.update(dt, game.v);
+    coins.update(dt, game.v, game.state === "playing" && game.v > CFG.stopSpeed);
     renderer.advance(dt, game.v);
   }
 
@@ -1450,6 +1615,7 @@ function frame(now) {
     ctx.drawImage(renderer.scenery, 0, 0, W, H);
   if (game.state !== "title") {
     renderer.drawStage(stage, game.contour);
+    coins.draw(now);      // コインは足場の上・棒人間の後ろ（ミラーで自動反転）
     dust.draw();          // 粉塵は足場の上・棒人間の後ろ（内部座標、ミラーで自動反転）
     player.draw(game.v);
   }
@@ -1461,11 +1627,11 @@ function frame(now) {
     hudTimer = 0;
     const m = Math.floor(game.distPx / W * CFG.screenMeters);
     $("distLabel").textContent = String(m);
+    $("coinLabel").textContent = String(coins.count);
     $("dirLabel").textContent = game.dir > 0 ? "▶" : "◀";
     const kmh = game.v / W * CFG.screenMeters * 3.6;
     $("speedLabel").textContent =
       game.v <= CFG.stopSpeed ? "停車中" : `${Math.round(kmh)} km/h`;
-    $("speedBar").style.transform = `scaleX(${clamp(game.v / CFG.maxSpeed, 0, 1)})`;
   }
 }
 requestAnimationFrame(frame);
